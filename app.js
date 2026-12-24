@@ -2,8 +2,6 @@ const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false}).setView([32.08,34.78],13);
 const layers={
   'רחובות':L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Tiles © Esri'}),
-  'אופניים':L.tileLayer('https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap © CyclOSM'}),
-  'טופוגרפית':L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',{maxZoom:17,attribution:'© OpenStreetMap © OpenTopoMap'}),
   'לוויין':L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Tiles © Esri'})
 };
 let baseName='רחובות';try{baseName=localStorage.getItem('base')||baseName}catch{}
