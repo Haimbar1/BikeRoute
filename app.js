@@ -80,11 +80,85 @@ const delRoute=id=>tx('readwrite',s=>s.delete(id));
 const lastId=()=>{try{return +localStorage.getItem('lastRoute')||0}catch{return 0}};
 const setLast=id=>{try{localStorage.setItem('lastRoute',id)}catch{}};
 
+/* ---------- shared routes: saved for everyone who uses the app (api/routes.js) ---------- */
+const hex=n=>[...crypto.getRandomValues(new Uint8Array(n))].map(b=>b.toString(16).padStart(2,'0')).join('');
+const store=(k,v)=>{try{if(v===undefined)return JSON.parse(localStorage.getItem(k));localStorage.setItem(k,JSON.stringify(v))}catch{return null}};
+function myKey(){let k=store('routeKey');if(!k){k=hex(16);store('routeKey',k)}return k}
+async function api(q,opt){
+  const x=await fetch('api/routes'+q,opt);
+  if(!x.ok)throw Object.assign(new Error('שגיאה במאגר'),{status:x.status});
+  return x.json();
+}
+const round=(v,n)=>Math.round(v*10**n)/10**n;
+const packRoute=r=>({ll:r.ll.map(p=>[round(p[0],6),round(p[1],6)]),ele:r.ele.map(v=>round(v,1)),
+  ...(r.hints?{hints:r.hints.map(h=>({cum:round(h.cum,1),k:h.k,exit:h.exit||0,a:round(h.a||0,1)})),gaps:r.gaps.map(g=>g.map(v=>round(v,1)))}:{})});
+// the elevation was already smoothed when the route was first made
+function unpackRoute(o){
+  const cum=[0],gain=[0];
+  for(let i=1;i<o.ll.length;i++){cum.push(cum[i-1]+hav(o.ll[i-1],o.ll[i]));gain.push(gain[i-1]+Math.max(0,o.ele[i]-o.ele[i-1]))}
+  return{...o,cum,gain,total:cum[cum.length-1],totalGain:gain[gain.length-1]};
+}
+const version=r=>`${r.ll.length}/${Math.round(r.total)}/${r.hints?1:0}`;
+let syncing=false,again=false;
+// Uploads this phone's own routes (new and changed) and removes deleted ones; whatever fails, e.g.
+// with no reception, is tried again at the next opening or when the phone is back online.
+async function syncShared(){
+  if(syncing){again=true;return}
+  syncing=true;
+  try{do{
+    again=false;
+    for(const id of store('delShared')||[]){
+      try{await api('?id='+id,{method:'DELETE',headers:{'x-route-key':myKey()}})}catch(e){if(e.status!==403)throw e}
+      store('delShared',(store('delShared')||[]).filter(x=>x!==id));
+    }
+    for(const it of await listRoutes()){
+      if(it.from||it.synced===version(it.route))continue;
+      let sid=it.sid;
+      if(!sid){                                          // keep the id first: a retry must not make a copy
+        sid=hex(12);const now=await getRoute(it.id);if(!now)continue;
+        await tx('readwrite',s=>s.put({...now,sid}));
+      }
+      const v=version(it.route);
+      try{
+        await api('',{method:'POST',headers:{'content-type':'application/json','x-route-key':myKey()},
+          body:JSON.stringify({id:sid,name:it.name,added:it.added,total:it.route.total,gain:it.route.totalGain,route:packRoute(it.route)})});
+      }catch(e){if(e.status===400||e.status===413)console.warn('route not accepted',it.name);else throw e;continue}
+      const now=await getRoute(it.id);
+      if(now)await tx('readwrite',s=>s.put({...now,synced:v}));
+      else store('delShared',[...(store('delShared')||[]),sid]);   // deleted while it was uploading
+    }
+  }while(again)}catch{}
+  finally{syncing=false}
+}
+async function renderShared(){
+  const box=$('shared');box.innerHTML='<div class="empty">טוען...</div>';
+  let rows;
+  try{rows=(await api('')).routes}catch{box.innerHTML='<div class="empty">המאגר המשותף לא זמין כרגע (אין קליטה?)</div>';return}
+  const mine=await listRoutes(),gone=store('delShared')||[];
+  rows=rows.filter(x=>!gone.includes(x.id)&&!mine.some(m=>m.sid===x.id||m.from===x.id));
+  box.innerHTML=rows.length?'':'<div class="empty">אין כרגע מסלולים של אחרים.</div>';
+  rows.forEach(x=>{
+    const d=document.createElement('div');d.className='item';
+    const n=document.createElement('div');n.className='name';n.textContent=x.name;
+    const sm=document.createElement('small');sm.textContent=`${(x.total/1000).toFixed(1)} ק"מ · ${x.gain} מ' טיפוס`;n.appendChild(sm);
+    const open=document.createElement('button');open.className='btn primary';open.textContent='פתח';
+    open.onclick=async()=>{
+      open.disabled=true;open.textContent='טוען...';
+      try{
+        const g=await api('?id='+x.id),route=unpackRoute(g.route);
+        const id=await tx('readwrite',s=>s.add({name:g.name,added:Date.now(),route,from:x.id,up:1})); // kept on the phone, works with no reception
+        setLast(id);showRoute(route);$('sheet').hidden=true;
+      }catch{open.disabled=false;open.textContent='פתח';sm.textContent='הטעינה נכשלה, נסה שוב'}
+    };
+    d.append(n,open);box.appendChild(d);
+  });
+}
+
 $('file').onchange=async e=>{
   const f=e.target.files[0];if(!f)return;
   try{
     const r=parseGPX(await f.text());showRoute(r);
-    setLast(await saveRoute(f.name.replace(/\.(gpx|xml)$/i,''),r));
+    setLast(await saveRoute(f.name.replace(/\.(gpx|xml)$/i,''),r));syncShared();
   }catch(err){msg(err.message)}
   e.target.value='';
 };
@@ -96,14 +170,17 @@ async function renderLib(){
     const n=document.createElement('div');n.className='name';
     n.textContent=it.name;
     const sm=document.createElement('small');
-    sm.textContent=`${(it.route.total/1000).toFixed(1)} ק"מ · ${Math.round(it.route.totalGain)} מ' טיפוס${needsUpdate(it)?' · ממתין לעדכון':''}`;
+    sm.textContent=`${(it.route.total/1000).toFixed(1)} ק"מ · ${Math.round(it.route.totalGain)} מ' טיפוס${needsUpdate(it)?' · ממתין לעדכון':''}${it.from?' · מהמאגר המשותף':''}`;
     n.appendChild(sm);
     const open=document.createElement('button');open.className='btn primary';open.textContent='פתח';
     open.onclick=()=>{showRoute(it.route);setLast(it.id);$('sheet').hidden=true};
     const gpx=document.createElement('button');gpx.className='btn';gpx.textContent='GPX';
     gpx.onclick=()=>downloadGPX(it.name,it.route);
     const del=document.createElement('button');del.className='btn del';del.textContent='מחק';
-    del.onclick=async()=>{if(confirm(`למחוק את "${it.name}"?`)){await delRoute(it.id);renderLib()}};
+    del.onclick=async()=>{if(!confirm(it.from?`להסיר את "${it.name}" מהטלפון? הוא יישאר במאגר המשותף.`:`למחוק את "${it.name}"? הוא יימחק גם מהמאגר המשותף.`))return;
+      const now=await getRoute(it.id);await delRoute(it.id);
+      if(!it.from&&now&&now.sid){store('delShared',[...(store('delShared')||[]),now.sid]);await syncShared()}
+      renderLib();if(it.from)renderShared();};
     d.append(n,open,gpx,del);box.appendChild(d);
   });
 }
@@ -322,7 +399,7 @@ $('crSave').onclick=async()=>{
   msg('שומר...');
   const {r,flat}=await finishRoute(crCoords());
   const id=await saveRoute(name,r);setLast(id);
-  exitCreate();showRoute(r);
+  exitCreate();showRoute(r);syncShared();
   if(flat)msg('נתוני הגובה לא זמינים כרגע, המסלול נשמר בלי גובה ובלי עליות');
 };
 
@@ -353,15 +430,16 @@ function sameRoad(old,now,near){
 const cumLen=(l,a,b)=>lineLen(l.slice(a,b+1));
 async function rebuildRoute(r,stop){
   const hasEle=r.totalGain>0,L=r.ll.map((p,i)=>hasEle?[p[0],p[1],r.ele[i]]:[p[0],p[1]]);
-  const n=L.length,near=Math.min(150,40+r.total/n/2),parts=[];let fresh=0;
+  const n=L.length,near=Math.min(150,40+r.total/n/2),parts=[];let fresh=0,missed=0;
   const section=async(a,b)=>{
     const old=L.slice(a,b+1),len=r.cum[b]-r.cum[a];
     if(stop())throw new Error('stopped');
-    if(len>30)for(const p of ['moped','fastbike']){
+    if(len>30&&(fresh||missed<8))for(const p of ['moped','fastbike']){
       try{const c=fromBrouter(await brouter(L[a],L[b],p,6));if(c.length>1&&sameRoad(old,c,near)){parts.push(c);fresh+=len;return}}
       catch(e){if(!e.noRoute)throw e}
     }
-    if(b-a>=2&&len>1200){
+    missed++;
+    if(b-a>=2&&len>1200&&(fresh||missed<8)){
       let m=a+1;while(m<b-1&&r.cum[m]-r.cum[a]<len/2)m++;
       await section(a,m);await section(m,b);
     }else parts.push(old);
@@ -402,8 +480,8 @@ async function updateOldRoutes(){
   }catch(e){if(watchId==null&&!cr)msg('עדכון המסלולים השמורים ימשיך בפתיחה הבאה של האפליקציה')}
   finally{updating=false}
 }
-window.addEventListener('online',updateOldRoutes);
-$('lib').onclick=async()=>{await renderLib();$('sheet').hidden=false};
+window.addEventListener('online',()=>syncShared().then(updateOldRoutes).then(syncShared));
+$('lib').onclick=async()=>{await renderLib();$('sheet').hidden=false;renderShared()};
 $('sheetClose').onclick=()=>$('sheet').hidden=true;
 (async()=>{
   try{
@@ -412,7 +490,7 @@ $('sheetClose').onclick=()=>$('sheet').hidden=true;
     if(old){setLast(await saveRoute('מסלול שמור',JSON.parse(old)));localStorage.removeItem('route')}
     const id=lastId();if(id){const it=await getRoute(id);if(it)showRoute(it.route)}
   }catch{}
-  resumeRide();updateOldRoutes();
+  resumeRide();syncShared().then(updateOldRoutes).then(syncShared);
 })();
 
 /* ---------- ride ---------- */
