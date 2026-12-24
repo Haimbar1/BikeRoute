@@ -50,7 +50,7 @@ function buildRoute(ll,ele){
   return{ll,ele:sm,cum,gain,total:cum[cum.length-1],totalGain:gain[gain.length-1]};
 }
 function showRoute(r){
-  route=r;
+  route=r;if(S){S.idx=null;S.pos=null}
   if(routeLayer)routeLayer.remove();
   routeLayer=L.layerGroup([
     L.polyline(r.ll,{color:'#ef4444',weight:6,opacity:.85}),
@@ -60,7 +60,7 @@ function showRoute(r){
   map.fitBounds(L.latLngBounds(r.ll),{padding:[60,20]});
   $('left').textContent=(r.total/1000).toFixed(1);
   $('climbleft').textContent=Math.round(r.totalGain);
-  turns=findTurns(r);climbs=findClimbs(r);hideGuidance();
+  turns=routeTurns(r);climbs=findClimbs(r);hideGuidance();
   msg(`מסלול: ${(r.total/1000).toFixed(1)} ק"מ, טיפוס ${Math.round(r.totalGain)} מ' · ${turns.length} פניות, ${climbs.length} עליות`);
 }
 /* ---------- route library (IndexedDB) ---------- */
@@ -121,22 +121,121 @@ let cr=null;
 // BRouter profiles: "moped" takes main roads (trunk/primary) the direct way but never motorways or
 // dirt tracks; "fastbike" (road bike) avoids trunk roads, so it detours on quieter streets.
 const PROFILES={main:'moped',quiet:'fastbike'};
+// The free router refuses requests that come too close together: one at a time, with retries.
+let brQueue=Promise.resolve();
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const osrm=async(a,b)=>(await(await fetch(`https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${b[1]},${b[0]}?overview=full&geometries=geojson`)).json()).routes[0].geometry.coordinates;
-const brouter=async(a,b,p)=>(await(await fetch(`https://brouter.de/brouter?lonlats=${a[1]},${a[0]}|${b[1]},${b[0]}&profile=${p}&alternativeidx=0&format=geojson`)).json()).features[0].geometry.coordinates;
+const brouterOnce=async(a,b,p)=>(await(await fetch(`https://brouter.de/brouter?lonlats=${a[1]},${a[0]}|${b[1]},${b[0]}&profile=${p}&alternativeidx=0&format=geojson&timode=2`)).json()).features[0];
+const brouter=(a,b,p)=>{
+  const q=brQueue.then(async()=>{for(let i=0;;i++){try{return await brouterOnce(a,b,p)}catch(e){if(i>=2)throw e;await pause(1500*(i+1))}}});
+  brQueue=q.catch(()=>{}).then(()=>pause(300));
+  return q;
+};
+// BRouter's answer as [lat,lon,elevation] points, with its list of junctions (.hints: point index,
+// command, roundabout exit, angle)
+const fromBrouter=f=>{
+  const c=f.geometry.coordinates.map(p=>typeof p[2]==='number'?[p[1],p[0],p[2]]:[p[1],p[0]]);
+  if(Array.isArray(f.properties&&f.properties.voicehints))c.hints=f.properties.voicehints.map(h=>({i:h[0],k:h[1],exit:h[2],a:h[4]||0}));
+  return c;
+};
 async function snap(a,b,mode){
   if(mode==='line')return[a,b];
   try{
-    let c;
-    try{c=await brouter(a,b,PROFILES[mode]||PROFILES.main)}catch{msg('הניתוב נכשל, מנתב לפי כבישי רכב');c=await osrm(a,b)}
-    return c.map(p=>[p[1],p[0]]);
+    try{return fromBrouter(await brouter(a,b,PROFILES[mode]||PROFILES.main))}
+    catch{msg('הניתוב נכשל, מנתב לפי כבישי רכב');return(await osrm(a,b)).map(p=>[p[1],p[0]])}
   }catch{msg('הניתוב נכשל, משתמש בקו ישר');return[a,b]}
 }
 try{const m=localStorage.getItem('crMode');if(m&&[...$('crMode').options].some(o=>o.value===m))$('crMode').value=m}catch{}
 $('crMode').onchange=()=>{try{localStorage.setItem('crMode',$('crMode').value)}catch{}};
+// A point tapped a little off the road (a parking lot, a side street) sends the route on a small
+// detour through it. If the direct way between its neighbours passes right by it, use that instead.
+const JOIN_NEAR=80;
+async function joinAround(leg,a,mid,b,mode){
+  let c;try{c=fromBrouter(await brouter(a,b,PROFILES[mode]))}catch{return}   // no answer = keep the route as it is
+  if(!cr||!leg.prev||!leg.prev.coords||!leg.coords||c.length<3)return;
+  const kx=111320*Math.cos(rad(mid[0])),ky=110540;let d=1e9;
+  for(let i=1;i<c.length;i++){
+    const ax=(c[i-1][1]-mid[1])*kx,ay=(c[i-1][0]-mid[0])*ky,dx=(c[i][1]-c[i-1][1])*kx,dy=(c[i][0]-c[i-1][0])*ky;
+    const l=dx*dx+dy*dy,t=l?Math.min(1,Math.max(0,-(ax*dx+ay*dy)/l)):0;
+    d=Math.min(d,Math.hypot(ax+dx*t,ay+dy*t));
+  }
+  if(d<=JOIN_NEAR&&lineLen(c)<lineLen(leg.prev.coords)+lineLen(leg.coords)-20)leg.join=c;
+}
+const lineLen=l=>{let s=0;for(let i=1;i<l.length;i++)s+=hav(l[i-1],l[i]);return s};
+function crCoords(){
+  const parts=[];
+  for(let i=0;i<cr.legs.length;i++){
+    const nx=cr.legs[i+1];
+    if(nx&&nx.join){parts.push(nx.join);i++}
+    else if(cr.legs[i].coords)parts.push(cr.legs[i].coords);
+  }
+  // junctions the router named; "gaps" are stretches it said nothing about (a straight line, the
+  // other router, and around each tapped point), where turns are worked out from the line's shape
+  const out=[],hints=[],gaps=[];
+  parts.forEach((p,n)=>{
+    const idx=p.map(q=>{const l=out[out.length-1];if(!l||l[0]!==q[0]||l[1]!==q[1])out.push(q);return out.length-1});
+    if(n)gaps.push([idx[0],idx[0]]);
+    if(p.hints)p.hints.forEach(h=>{if(idx[h.i]!=null)hints.push({...h,i:idx[h.i]})});
+    else gaps.push([idx[0],idx[idx.length-1]]);
+  });
+  out.hints=hints;out.gaps=gaps;
+  return out;
+}
+// Drop points that are within tol meters of the line, so corners stay exactly on the road.
+function simplify(ll,tol){
+  const keep=new Uint8Array(ll.length);keep[0]=keep[ll.length-1]=1;
+  const st=[[0,ll.length-1]];
+  while(st.length){
+    const [a,b]=st.pop(),kx=111320*Math.cos(rad(ll[a][0])),ky=110540;
+    const dx=(ll[b][1]-ll[a][1])*kx,dy=(ll[b][0]-ll[a][0])*ky,l=dx*dx+dy*dy;
+    let m=0,mi=-1;
+    for(let i=a+1;i<b;i++){
+      const x=(ll[i][1]-ll[a][1])*kx,y=(ll[i][0]-ll[a][0])*ky,t=l?Math.min(1,Math.max(0,(x*dx+y*dy)/l)):0;
+      const d=Math.hypot(x-dx*t,y-dy*t);if(d>m){m=d;mi=i}
+    }
+    if(m>tol){keep[mi]=1;st.push([a,mi],[mi,b])}
+  }
+  return ll.filter((_,i)=>keep[i]);
+}
+// Elevation is taken at even spacing along the route and those points are added to the line itself.
+// It comes from the router when it gave it for every point (raw = the line before simplify), else
+// from the elevation service, which has a daily limit.
+async function withElevation(ll,raw){
+  const total=lineLen(ll),step=Math.max(100,total/800),out=[ll[0]],at=[0];
+  let pos=0,next=step;
+  for(let i=1;i<ll.length;i++){
+    const a=ll[i-1],b=ll[i],d=hav(a,b);
+    while(d>0&&next<pos+d){
+      const t=(next-pos)/d;at.push(out.length);
+      out.push([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t]);next+=step;
+    }
+    pos+=d;out.push(b);
+  }
+  if(at[at.length-1]!==out.length-1)at.push(out.length-1);
+  let e;
+  if(raw.every(p=>p.length>2)){
+    const c=[0];for(let i=1;i<raw.length;i++)c.push(c[i-1]+hav(raw[i-1],raw[i]));
+    const k=c[c.length-1]/total;let j=0;
+    e=at.map((_,q)=>{
+      const d=(q===at.length-1?total:q*step)*k;
+      while(j<raw.length-2&&c[j+1]<d)j++;
+      const t=c[j+1]>c[j]?Math.min(1,(d-c[j])/(c[j+1]-c[j])):0;
+      return raw[j][2]+(raw[j+1][2]-raw[j][2])*t;
+    });
+  }else e=await elevations(at.map(i=>out[i]));
+  if(e.length!==at.length||e.some(v=>typeof v!=='number'))throw new Error('elevation');
+  const sm=e.map((_,i)=>{const w=e.slice(Math.max(0,i-1),i+2);return w.reduce((x,y)=>x+y,0)/w.length});
+  const cum=[0];for(let i=1;i<out.length;i++)cum.push(cum[i-1]+hav(out[i-1],out[i]));
+  const ele=[];
+  for(let k=0;k<at.length-1;k++)for(let i=at[k];i<=at[k+1];i++){
+    const l=cum[at[k+1]]-cum[at[k]];ele[i]=sm[k]+(sm[k+1]-sm[k])*(l?(cum[i]-cum[at[k]])/l:0);
+  }
+  return{ll:out,ele};
+}
 function crRedraw(){
-  const all=cr.legs.flatMap(l=>l.coords||[]);
+  const all=crCoords();
   cr.line.setLatLngs(all);
-  const ready=cr.legs.every(l=>l.coords);
+  const ready=cr.legs.every(l=>l.ready);
   let len=0;for(let i=1;i<all.length;i++)len+=hav(all[i-1],all[i]);
   $('crUndo').disabled=!cr.pts.length;
   $('crInfo').textContent=cr.pts.length?`${cr.pts.length} נקודות · ${(len/1000).toFixed(1)} ק"מ${ready?'':' (מחשב...)'}`:'הקש על המפה כדי להוסיף נקודות';
@@ -145,8 +244,13 @@ function crAdd(e){
   const p=[e.latlng.lat,e.latlng.lng];
   const m=L.marker(p,{icon:L.divIcon({className:'',html:`<div class="pt">${cr.pts.length+1}</div>`,iconSize:[22,22]})}).addTo(cr.layer);
   if(cr.pts.length){
-    const leg={coords:null};cr.legs.push(leg);
-    snap(cr.pts[cr.pts.length-1],p,$('crMode').value).then(c=>{leg.coords=c;if(cr)crRedraw()});
+    const mode=$('crMode').value,mid=cr.pts[cr.pts.length-1],before=cr.pts[cr.pts.length-2];
+    const leg={coords:null,ready:false,prev:cr.legs[cr.legs.length-1]};cr.legs.push(leg);
+    leg.done=(async()=>{
+      leg.coords=await snap(mid,p,mode);if(cr)crRedraw();
+      if(before&&mode==='main'){await leg.prev.done;if(!leg.prev.join)await joinAround(leg,before,mid,p,mode)}
+      leg.ready=true;if(cr)crRedraw();
+    })();
   }
   cr.pts.push(p);cr.markers.push(m);crRedraw();
 }
@@ -193,18 +297,21 @@ async function elevations(pts){
 }
 $('crSave').onclick=async()=>{
   if(cr.pts.length<2)return msg('צריך לפחות 2 נקודות');
-  if(!cr.legs.every(l=>l.coords))return msg('המתן, המסלול עדיין מחושב');
+  if(!cr.legs.every(l=>l.ready))return msg('המתן, המסלול עדיין מחושב');
   const name=(prompt('שם למסלול:')||'').trim();
   if(!name)return;
   msg('שומר...');
-  let ll=cr.legs.flatMap(l=>l.coords);
-  const step=Math.max(1,Math.ceil(ll.length/400));
-  ll=ll.filter((_,i)=>i%step===0||i===ll.length-1);
-  let ele;
-  try{ele=await elevations(ll)}catch{ele=ll.map(()=>0);msg('נתוני גובה לא זמינים, נשמר בלי גובה')}
-  const r=buildRoute(ll,ele);
+  const raw=crCoords();let ll=simplify(raw,3),ele,flat=false;
+  try{({ll,ele}=await withElevation(ll,raw))}catch{ele=ll.map(()=>0);flat=true}
+  ll=ll.map(p=>[p[0],p[1]]);
+  const r=buildRoute(ll,ele),rc=[0];
+  for(let i=1;i<raw.length;i++)rc.push(rc[i-1]+hav(raw[i-1],raw[i]));
+  const k=rc[rc.length-1]?r.total/rc[rc.length-1]:1;
+  r.hints=raw.hints.map(h=>({cum:rc[h.i]*k,k:h.k,exit:h.exit,a:h.a}));
+  r.gaps=raw.gaps.map(([a,b])=>[rc[a]*k-30,rc[b]*k+30]);
   const id=await saveRoute(name,r);setLast(id);
   exitCreate();showRoute(r);
+  if(flat)msg('נתוני הגובה לא זמינים כרגע, המסלול נשמר בלי גובה ובלי עליות');
 };
 $('lib').onclick=async()=>{await renderLib();$('sheet').hidden=false};
 $('sheetClose').onclick=()=>$('sheet').hidden=true;
@@ -215,6 +322,7 @@ $('sheetClose').onclick=()=>$('sheet').hidden=true;
     if(old){setLast(await saveRoute('מסלול שמור',JSON.parse(old)));localStorage.removeItem('route')}
     const id=lastId();if(id){const it=await getRoute(id);if(it)showRoute(it.route)}
   }catch{}
+  resumeRide();
 })();
 
 /* ---------- ride ---------- */
@@ -264,6 +372,12 @@ function along(arr,d){
   const t=c[hi]>c[lo]?(d-c[lo])/(c[hi]-c[lo]):0;
   return arr[lo]+(arr[hi]-arr[lo])*t;
 }
+// keep the rider in the middle of the visible map, at whatever zoom the rider chose
+function centerOn(p,z=map.getZoom()){
+  const top=$('stats').offsetHeight+($('turn').hidden?0:$('turn').offsetHeight+8);
+  const bot=$('bar').offsetHeight+($('climbCard').hidden?0:$('climbCard').offsetHeight+8);
+  map.setView(map.unproject(map.project(p,z).add([0,(bot-top)/2]),z),z,{animate:true});
+}
 function onPos(pos){
   const c=pos.coords,p=[c.latitude,c.longitude];
   if(c.accuracy>50)return msg('אות GPS חלש...');
@@ -273,7 +387,7 @@ function onPos(pos){
   if(S.last){
     const d=hav(S.last,p);
     if(d>3){S.dist+=d;trail.addLatLng(p);}            // ignore GPS jitter
-    if(c.altitude!=null){                              // climb with 3m hysteresis
+    if(c.altitude!=null&&!S.onRoute){                              // climb with 3m hysteresis
       S.altSm=S.altSm==null?c.altitude:S.altSm*.8+c.altitude*.2;
       if(S.altRef==null)S.altRef=S.altSm;
       const df=S.altSm-S.altRef;
@@ -284,9 +398,15 @@ function onPos(pos){
   const kmh=c.speed!=null&&c.speed>=0?c.speed*3.6:0;
   $('speed').textContent=kmh.toFixed(1);
   $('dist').textContent=(S.dist/1000).toFixed(1);
-  $('climb').textContent=Math.round(S.climb);
   if(route){
     const n=nearest(p,c.speed>1.5?c.heading:null);
+    // on the route, count its own climb (GPS altitude is noisy and adds climb that isn't there)
+    const on=n.d<GRADE_MAX_OFF&&route.totalGain>0;
+    if(on&&S.onRoute&&S.pos!=null){
+      if(n.pos>S.pos){if(n.pos-S.pos<1000)S.climb+=along(route.gain,n.pos)-along(route.gain,S.pos);S.pos=n.pos}
+      else if(S.pos-n.pos>100)S.pos=n.pos;
+    }else S.pos=n.pos;
+    S.onRoute=on;if(on)S.altSm=S.altRef=null;
     $('left').textContent=Math.max(0,(route.total-n.pos)/1000).toFixed(1);
     $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,n.pos)));
     // grade of the road under the rider: 40m behind to 60m ahead (shifted inward at the ends), lightly smoothed
@@ -298,14 +418,33 @@ function onPos(pos){
     }else{S.grade=null;$('grade').textContent='--'}
     $('warn').hidden=n.d<OFF_ROUTE;
     updateGuidance(n.pos);
-  }
-  if(following)map.setView(p,Math.max(map.getZoom(),16),{animate:true});
+  }else S.onRoute=false;
+  $('climb').textContent=Math.round(S.climb);
+  if(following)centerOn(p);
+  if(Date.now()-savedAt>5000)saveRide();
 }
 /* ---------- guidance: off-route alert, next turn, next climb ---------- */
+const TURN_AHEAD=1000;  // a turn is announced from this distance
+const THEN_AHEAD=200;   // the turn right after it is shown too when it's this close
+const CLIMB_AHEAD=2000; // a climb is shown from this distance before it starts
 const OFF_ROUTE=500;   // meters from the route before the "off route" alert
 const GRADE_MAX_OFF=60; // beyond this the route's grade isn't the road you're on
 const fmtD=m=>m<1000?`${Math.max(10,Math.round(m/10)*10)} מ'`:`${(m/1000).toFixed(1)} ק"מ`;
 
+// point on the route line at a distance from its start
+function pointAt(r,d){
+  const c=r.cum,n=c.length;if(d<=0)return r.ll[0];if(d>=c[n-1])return r.ll[n-1];
+  let lo=0,hi=n-1;while(hi-lo>1){const m=(lo+hi)>>1;if(c[m]<=d)lo=m;else hi=m}
+  const t=c[hi]>c[lo]?(d-c[lo])/(c[hi]-c[lo]):0,a=r.ll[lo],b=r.ll[hi];
+  return[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+}
+// Going straight on through a roundabout bends the line but isn't a turn.
+function straightThrough(r,d){
+  if(d<110||d>r.total-110)return false;
+  const [A,B,C,D]=[-110,-55,55,110].map(x=>pointAt(r,d+x)),h=[bearing(A,B),bearing(B,C),bearing(C,D)];
+  const df=(x,y)=>Math.abs(((x-y+540)%360)-180);
+  return df(h[0],h[1])<25&&df(h[1],h[2])<25&&df(h[0],h[2])<25;
+}
 // A turn = heading change of 55°+ between the 40m before and the 40m after a point.
 function findTurns(r){
   const L=r.ll,cum=r.cum,n=L.length,raw=[];
@@ -314,7 +453,7 @@ function findTurns(r){
     let b=i;while(b<n-1&&cum[b]-cum[i]<40)b++;
     if(cum[i]-cum[a]<20||cum[b]-cum[i]<20)continue;
     const d=((bearing(L[i],L[b])-bearing(L[a],L[i])+540)%360)-180;
-    if(Math.abs(d)>=55)raw.push({i,d});
+    if(Math.abs(d)>=55&&!straightThrough(r,cum[i]))raw.push({i,d});
   }
   const out=[];
   raw.forEach(t=>{           // merge neighbours within 50m, keep the sharpest
@@ -322,15 +461,54 @@ function findTurns(r){
     if(last&&cum[t.i]-cum[last.i]<50){if(Math.abs(t.d)>Math.abs(last.d))out[out.length-1]=t}
     else out.push(t);
   });
-  return out.map(t=>({cum:cum[t.i],d:t.d,ll:L[t.i],i:t.i}));
+  return out.map(t=>({cum:cum[t.i],d:roadAngle(r,cum[t.i],t.d),ll:L[t.i],i:t.i}));
 }
-function turnInfo(d){
+// How sharp the turn really is: the road's direction before the junction against its direction after
+// it. A rounded corner measured only next to the junction looks like a slight turn.
+function roadAngle(r,d,near){
+  if(d<100||d>r.total-100)return near;
+  const w=((bearing(pointAt(r,d+30),pointAt(r,d+100))-bearing(pointAt(r,d-100),pointAt(r,d-30))+540)%360)-180;
+  return Math.sign(w)===Math.sign(near)&&Math.abs(w)>Math.abs(near)&&Math.abs(w)<=115?w:near;
+}
+// Turns for a route: the router's own junction list when the route has one, else from its shape.
+const CMD={2:-1,3:-1,4:-1,5:1,6:1,7:1,8:-1,9:1};   // left / right; 8, 9 = keep left / right at a fork
+function routeTurns(r){
+  const shape=findTurns(r);
+  if(!r.hints)return shape;
+  const out=[];
+  r.hints.forEach(h=>{
+    const t={cum:h.cum,ll:pointAt(r,h.cum)},last=out[out.length-1];
+    if(h.k===13||h.k===14)t.exit=Math.abs(h.exit),t.d=wideAngle(r,h.cum);
+    else if(h.k===10||h.k===11||h.k===15)t.d=180;
+    else if(h.k===8||h.k===9){t.keep=true;t.d=CMD[h.k]*30}
+    else if(CMD[h.k]){
+      if(Math.abs(h.a)<20)return;
+      // one junction can come as two small turns the same way
+      if(last&&last.d0&&h.cum-last.cum<40&&Math.sign(last.d0)===CMD[h.k]){last.d0+=h.a;last.d=last.d0;return}
+      t.d0=h.a;t.d=roadAngle(r,h.cum,h.a);
+    }else return;
+    out.push(t);
+  });
+  shape.forEach(t=>{if(r.gaps.some(g=>t.cum>=g[0]&&t.cum<=g[1])&&!out.some(o=>Math.abs(o.cum-t.cum)<40))out.push(t)});
+  return out.sort((a,b)=>a.cum-b.cum);
+}
+function wideAngle(r,d){
+  return((bearing(pointAt(r,d+70),pointAt(r,d+120))-bearing(pointAt(r,d-80),pointAt(r,d-20))+540)%360)-180;
+}
+function turnInfo(t){
+  const d=t.d;
+  if(t.exit){
+    const x=Math.abs(d)<40?['↑','ישר']:Math.abs(d)>150?['↩','פרסה']:d>0?['↱','ימינה']:['↰','שמאלה'];
+    return{arrow:x[0],text:`בכיכר ${x[1]} (יציאה ${t.exit})`};
+  }
+  if(t.keep)return{arrow:d>0?'↗':'↖',text:`להיצמד ${d>0?'ימינה':'שמאלה'}`};
   const a=Math.abs(d);
   if(a>150)return{arrow:'↩',text:'פרסה'};
-  return{arrow:d>0?'↱':'↰',text:`${a>110?'פנייה חדה':a>80?'פנייה':'פנייה קלה'} ${d>0?'ימינה':'שמאלה'}`};
+  return{arrow:d>0?'↱':'↰',text:`${a>120?'פנייה חדה':a>=60?'פנייה':'פנייה קלה'} ${d>0?'ימינה':'שמאלה'}`};
 }
 
-// A climb = sustained rise (2.5m per 100m) that gains 15m+ over 200m+, ending at its peak.
+// A climb = sustained rise (2.5m per 100m) that gains 15m+ over 200m+ at 2%+ on average. It ends at
+// its peak, or where the road stays nearly flat (under 1.5%) for 500m.
 function findClimbs(r){
   const step=25,m=Math.floor(r.total/step)+1,e=[];
   if(r.cum.length<2||m<10)return[];
@@ -346,9 +524,10 @@ function findClimbs(r){
     if(s[k+4]-s[k]<2.5){k++;continue}
     let st=k,back=0;while(st>0&&back<8&&s[st-1]<s[st]-0.3){st--;back++}
     let peak=k,q=k;
-    while(q<m-1&&s[q]>s[peak]-6){if(s[q]>=s[peak])peak=q;q++}
+    while(q<m-1&&s[q]>s[peak]-6&&!(q-st>=20&&s[q]-s[q-20]<7.5)){if(s[q]>=s[peak])peak=q;q++}
+    while(peak-4>st&&s[peak]-s[peak-4]<1.5)peak--;     // cut the flat tail
     const gain=s[peak]-s[st],len=(peak-st)*step;
-    if(gain>=15&&len>=200){
+    if(gain>=15&&len>=200&&gain/len>=.02){
       let mx=0;for(let z=st;z+4<=peak;z++)mx=Math.max(mx,s[z+4]-s[z]);
       out.push({startCum:st*step,endCum:peak*step,gain,len,avg:gain/len*100,max:mx,prof:s.slice(st,peak+1)});
       k=peak+1;
@@ -373,7 +552,7 @@ function drawClimb(c,pos){
     ctx.fillStyle='#fff';ctx.fillRect(px-1,0,2,H);
   }
   ctx.fillStyle='#fff';ctx.font='11px system-ui';
-  ctx.textAlign='left';ctx.fillText(`${Math.round(max)} מ'`,4,11);
+  ctx.textAlign='left';ctx.fillText(`\u2066${Math.round(max)}\u2069 מ'`,4,11);
   ctx.textAlign='right';ctx.fillText(`${(c.len/1000).toFixed(1)} ק"מ`,W-4,11);
 }
 function hideGuidance(){
@@ -381,38 +560,61 @@ function hideGuidance(){
   if(turnMarker){turnMarker.remove();turnMarker=null}
 }
 function updateGuidance(pos){
-  const el=$('turn'),t=turns.find(t=>t.cum>pos+10);
-  el.hidden=false;
-  if(t){
-    const inf=turnInfo(t.d),key=t.i+inf.arrow;
+  const el=$('turn'),ti=turns.findIndex(t=>t.cum>pos+10),t=turns[ti],end=route.total-pos;
+  // say nothing about a turn that's still far away
+  if(t&&t.cum-pos<=TURN_AHEAD){
+    const inf=turnInfo(t),key=t.cum+inf.arrow,nx=turns[ti+1];
     el.textContent=`${inf.arrow} ${inf.text} בעוד ${fmtD(t.cum-pos)}`;
+    if(nx&&nx.cum-t.cum<=THEN_AHEAD){const n=turnInfo(nx);el.append(Object.assign(document.createElement('small'),{textContent:`ואז אחרי ${fmtD(nx.cum-t.cum)}: ${n.arrow} ${n.text}`}))}
+    el.hidden=false;
     if(!turnMarker||turnMarker._key!==key){
       if(turnMarker)turnMarker.remove();
       turnMarker=L.marker(t.ll,{icon:L.divIcon({className:'',html:`<div class="tm">${inf.arrow}</div>`,iconSize:[34,34]}),interactive:false,zIndexOffset:500}).addTo(map);
       turnMarker._key=key;
     }
   }else{
-    el.textContent=`🏁 סוף המסלול בעוד ${fmtD(Math.max(0,route.total-pos))}`;
     if(turnMarker){turnMarker.remove();turnMarker=null}
+    el.hidden=!!t||end>TURN_AHEAD;
+    if(!el.hidden)el.textContent=`🏁 סוף המסלול בעוד ${fmtD(Math.max(0,end))}`;
   }
   const c=climbs.find(c=>c.endCum>pos+10),card=$('climbCard');
-  if(!c){card.hidden=true;document.body.classList.remove('hasclimb');return}
+  if(!c||c.startCum-pos>CLIMB_AHEAD){card.hidden=true;document.body.classList.remove('hasclimb');return}
   card.hidden=false;document.body.classList.add('hasclimb');
   $('climbTxt').textContent=pos<c.startCum?`עלייה בעוד ${fmtD(c.startCum-pos)}`:`בעלייה · נותרו ${fmtD(c.endCum-pos)} לפסגה`;
   $('climbTxt2').textContent=`אורך ${(c.len/1000).toFixed(1)} ק"מ · +${Math.round(c.gain)} מ' · ממוצע ${c.avg.toFixed(1)}% · מקס' ${c.max.toFixed(0)}%`;
   drawClimb(c,pos);
 }
 
-async function startRide(){
+// The ride is kept on the phone while riding: Android may close the page in the background.
+let savedAt=0;
+const RIDE_KEY='ride',RESUME_MS=3*3600e3;
+function saveRide(){
+  if(watchId==null)return;savedAt=Date.now();
+  const tr=[];trail.getLatLngs().forEach(q=>{const l=tr[tr.length-1],c=[+q.lat.toFixed(5),+q.lng.toFixed(5)];if(!l||hav(l,c)>=20)tr.push(c)});
+  try{localStorage.setItem(RIDE_KEY,JSON.stringify({S,savedAt,trail:tr}))}catch{}
+}
+function resumeRide(){
+  if(watchId!=null)return;
+  let o;try{o=JSON.parse(localStorage.getItem(RIDE_KEY))}catch{}
+  if(!o||!o.S)return;
+  if(Date.now()-o.savedAt>RESUME_MS){localStorage.removeItem(RIDE_KEY);return}
+  startRide(o);msg('הרכיבה ממשיכה מאיפה שנעצרה');
+}
+async function startRide(old){
   if(!navigator.geolocation)return msg('אין תמיכה ב-GPS');
-  S={dist:0,climb:0,altSm:null,altRef:null,last:null,idx:null,grade:null,t0:Date.now()};
-  trail.setLatLngs([]);
+  S=old?old.S:{dist:0,climb:0,altSm:null,altRef:null,last:null,idx:null,pos:null,onRoute:false,grade:null,t0:Date.now()};
+  trail.setLatLngs(old?old.trail||[]:[]);
+  setFollow(true);
+  if(S.last)centerOn(S.last,16);else map.setZoom(16);
   watchId=navigator.geolocation.watchPosition(onPos,e=>msg('שגיאת GPS: '+e.message),{enableHighAccuracy:true,maximumAge:0,timeout:20000});
   timer=setInterval(()=>$('time').textContent=fmtT((Date.now()-S.t0)/1000),1000);
-  try{wakeLock=await navigator.wakeLock.request('screen')}catch{}
   $('go').textContent='סיים רכיבה';$('go').classList.add('stop');
+  saveRide();
+  try{wakeLock=await navigator.wakeLock.request('screen')}catch{}
 }
 function stopRide(){
+  if(!confirm('לסיים את הרכיבה?'))return;
+  try{localStorage.removeItem(RIDE_KEY)}catch{}
   navigator.geolocation.clearWatch(watchId);watchId=null;clearInterval(timer);
   try{wakeLock&&wakeLock.release()}catch{}
   $('go').textContent='התחל רכיבה';$('go').classList.remove('stop');
@@ -420,25 +622,58 @@ function stopRide(){
   msg(`סיכום: ${(S.dist/1000).toFixed(2)} ק"מ, ${Math.round(S.climb)} מ' טיפוס, ${$('time').textContent}`);
 }
 $('go').onclick=()=>watchId==null?startRide():stopRide();
+window.addEventListener('pagehide',saveRide);
 document.addEventListener('visibilitychange',async()=>{
+  if(document.visibilityState==='hidden')saveRide();
   if(document.visibilityState==='visible'&&watchId!=null){try{wakeLock=await navigator.wakeLock.request('screen')}catch{}}
 });
-$('follow').onclick=()=>{following=!following;$('follow').classList.toggle('on',following)};
-map.on('dragstart',()=>{following=false;$('follow').classList.remove('on')});
+function setFollow(on){following=on;$('follow').classList.toggle('on',on)}
+$('follow').onclick=()=>{setFollow(!following);if(following&&S&&S.last)centerOn(S.last,Math.max(map.getZoom(),16))};
+// moving the map by hand stops following; during a ride it comes back after 20 quiet seconds
+let back=null;
+const REFOLLOW_MS=20000;
+const later=()=>{clearTimeout(back);back=setTimeout(()=>{if(watchId!=null&&!cr&&!following){setFollow(true);if(S.last)centerOn(S.last)}},REFOLLOW_MS)};
+map.on('dragstart',()=>{setFollow(false);later()});
+map.on('dragend zoomend',()=>{if(!following)later()});
+
+/* ---------- layout: panels sit below / above each other by their real height ---------- */
+const fit=()=>{
+  const st=document.documentElement.style;
+  st.setProperty('--top',$('stats').offsetHeight+'px');
+  if(!$('bar').hidden)st.setProperty('--bar',$('bar').offsetHeight+'px');
+  st.setProperty('--turn',$('turn').hidden?'0px':$('turn').offsetHeight+8+'px');
+  st.setProperty('--card',$('climbCard').hidden?'0px':$('climbCard').offsetHeight+8+'px');
+};
+const ro=new ResizeObserver(fit);['stats','bar','turn','climbCard'].forEach(i=>ro.observe($(i)));fit();
 
 /* ---------- Bluetooth heart rate (Garmin HR broadcast / any BLE HR strap) ---------- */
+let hrDev=null;
 async function connectHR(){
   if(!navigator.bluetooth)return msg('Web Bluetooth נתמך רק ב-Chrome באנדרואיד (לא באייפון)');
   try{
     const dev=await navigator.bluetooth.requestDevice({filters:[{services:['heart_rate']}]});
-    dev.addEventListener('gattserverdisconnected',()=>{$('hr').textContent='--';$('ble').classList.remove('on');msg('הדופק התנתק')});
-    const srv=await dev.gatt.connect();
-    const ch=await(await srv.getPrimaryService('heart_rate')).getCharacteristic('heart_rate_measurement');
-    ch.addEventListener('characteristicvaluechanged',e=>{
-      const v=e.target.value;
-      $('hr').textContent=v.getUint8(0)&1?v.getUint16(1,true):v.getUint8(1);
+    const link=async()=>{
+      const srv=await dev.gatt.connect();
+      const ch=await(await srv.getPrimaryService('heart_rate')).getCharacteristic('heart_rate_measurement');
+      ch.addEventListener('characteristicvaluechanged',e=>{
+        const v=e.target.value;
+        $('hr').textContent=v.getUint8(0)&1?v.getUint16(1,true):v.getUint8(1);
+      });
+      await ch.startNotifications();
+      $('ble').classList.add('on');
+    };
+    let trying=false;
+    dev.addEventListener('gattserverdisconnected',async()=>{   // out of range / sensor asleep: keep trying
+      if(hrDev!==dev)return;
+      $('hr').textContent='--';$('ble').classList.remove('on');
+      if(trying)return;trying=true;msg('הדופק התנתק, מתחבר מחדש...');
+      for(let i=0;i<60&&hrDev===dev;i++){
+        await new Promise(r=>setTimeout(r,Math.min(30000,3000*(i+1))));
+        try{if(hrDev===dev)await link();break}catch{}
+      }
+      trying=false;
     });
-    await ch.startNotifications();
+    hrDev=dev;await link();
     $('ble').classList.add('on');msg('דופק מחובר: '+(dev.name||''));
   }catch(e){msg('חיבור נכשל: '+e.message)}
 }
