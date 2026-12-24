@@ -96,7 +96,7 @@ async function renderLib(){
     const n=document.createElement('div');n.className='name';
     n.textContent=it.name;
     const sm=document.createElement('small');
-    sm.textContent=`${(it.route.total/1000).toFixed(1)} ק"מ · ${Math.round(it.route.totalGain)} מ' טיפוס`;
+    sm.textContent=`${(it.route.total/1000).toFixed(1)} ק"מ · ${Math.round(it.route.totalGain)} מ' טיפוס${needsUpdate(it)?' · ממתין לעדכון':''}`;
     n.appendChild(sm);
     const open=document.createElement('button');open.className='btn primary';open.textContent='פתח';
     open.onclick=()=>{showRoute(it.route);setLast(it.id);$('sheet').hidden=true};
@@ -125,9 +125,14 @@ const PROFILES={main:'moped',quiet:'fastbike'};
 let brQueue=Promise.resolve();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const osrm=async(a,b)=>(await(await fetch(`https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${b[1]},${b[0]}?overview=full&geometries=geojson`)).json()).routes[0].geometry.coordinates;
-const brouterOnce=async(a,b,p)=>(await(await fetch(`https://brouter.de/brouter?lonlats=${a[1]},${a[0]}|${b[1]},${b[0]}&profile=${p}&alternativeidx=0&format=geojson&timode=2`)).json()).features[0];
-const brouter=(a,b,p)=>{
-  const q=brQueue.then(async()=>{for(let i=0;;i++){try{return await brouterOnce(a,b,p)}catch(e){if(i>=2)throw e;await pause(1500*(i+1))}}});
+const brouterOnce=async(a,b,p)=>{
+  const q=await fetch(`https://brouter.de/brouter?lonlats=${a[1]},${a[0]}|${b[1]},${b[0]}&profile=${p}&alternativeidx=0&format=geojson&timode=2`);
+  if(q.status===400&&!/watchdog|killed|timeout/i.test(await q.text()))throw Object.assign(new Error('no route'),{noRoute:true});
+  if(!q.ok)throw new Error('router busy');
+  return(await q.json()).features[0];
+};
+const brouter=(a,b,p,tries=3)=>{
+  const q=brQueue.then(async()=>{for(let i=1;;i++){try{return await brouterOnce(a,b,p)}catch(e){if(e.noRoute||i>=tries)throw e;await pause(1500*i)}}});
   brQueue=q.catch(()=>{}).then(()=>pause(300));
   return q;
 };
@@ -169,6 +174,9 @@ function crCoords(){
     if(nx&&nx.join){parts.push(nx.join);i++}
     else if(cr.legs[i].coords)parts.push(cr.legs[i].coords);
   }
+  return joinParts(parts);
+}
+function joinParts(parts){
   // junctions the router named; "gaps" are stretches it said nothing about (a straight line, the
   // other router, and around each tapped point), where turns are worked out from the line's shape
   const out=[],hints=[],gaps=[];
@@ -295,13 +303,8 @@ async function elevations(pts){
   }
   return out;
 }
-$('crSave').onclick=async()=>{
-  if(cr.pts.length<2)return msg('צריך לפחות 2 נקודות');
-  if(!cr.legs.every(l=>l.ready))return msg('המתן, המסלול עדיין מחושב');
-  const name=(prompt('שם למסלול:')||'').trim();
-  if(!name)return;
-  msg('שומר...');
-  const raw=crCoords();let ll=simplify(raw,3),ele,flat=false;
+async function finishRoute(raw){
+  let ll=simplify(raw,3),ele,flat=false;
   try{({ll,ele}=await withElevation(ll,raw))}catch{ele=ll.map(()=>0);flat=true}
   ll=ll.map(p=>[p[0],p[1]]);
   const r=buildRoute(ll,ele),rc=[0];
@@ -309,10 +312,97 @@ $('crSave').onclick=async()=>{
   const k=rc[rc.length-1]?r.total/rc[rc.length-1]:1;
   r.hints=raw.hints.map(h=>({cum:rc[h.i]*k,k:h.k,exit:h.exit,a:h.a}));
   r.gaps=raw.gaps.map(([a,b])=>[rc[a]*k-30,rc[b]*k+30]);
+  return{r,flat};
+}
+$('crSave').onclick=async()=>{
+  if(cr.pts.length<2)return msg('צריך לפחות 2 נקודות');
+  if(!cr.legs.every(l=>l.ready))return msg('המתן, המסלול עדיין מחושב');
+  const name=(prompt('שם למסלול:')||'').trim();
+  if(!name)return;
+  msg('שומר...');
+  const {r,flat}=await finishRoute(crCoords());
   const id=await saveRoute(name,r);setLast(id);
   exitCreate();showRoute(r);
   if(flat)msg('נתוני הגובה לא זמינים כרגע, המסלול נשמר בלי גובה ובלי עליות');
 };
+
+/* ---------- bringing older saved routes up to date ---------- */
+// Routes saved before the router's junction list was used have few points and no junctions. When the
+// app opens they're routed again in short sections; a section is replaced only when the answer
+// follows the same road, otherwise it stays as it was. The original is kept in the record (prev).
+const offLine=(p,l)=>{       // distance in meters from a point to a line
+  const kx=111320*Math.cos(rad(p[0])),ky=110540;let m=1e9;
+  for(let i=1;i<l.length;i++){
+    const ax=(l[i-1][1]-p[1])*kx,ay=(l[i-1][0]-p[0])*ky,dx=(l[i][1]-l[i-1][1])*kx,dy=(l[i][0]-l[i-1][0])*ky;
+    const q=dx*dx+dy*dy,t=q?Math.min(1,Math.max(0,-(ax*dx+ay*dy)/q)):0;
+    m=Math.min(m,Math.hypot(ax+dx*t,ay+dy*t));
+  }
+  return m;
+};
+const uTurnish=(L,i)=>i>0&&i<L.length-1&&Math.abs(((bearing(L[i],L[i+1])-bearing(L[i-1],L[i])+540)%360)-180)>110;
+function sameRoad(old,now,near){
+  const a=lineLen(old),b=lineLen(now),off=old.map(p=>offLine(p,now));
+  if(Math.max(...off)<=40)return b<=a*1.2+60&&now.every(p=>offLine(p,old)<=near);
+  // a small detour that turns back on itself = a point that was tapped just off the road
+  const bad=off.map((d,i)=>d>40?i:-1).filter(i=>i>=0),lo=bad[0],hi=bad[bad.length-1];
+  if(Math.max(...off)>250||a-b<20||a-b>800||cumLen(old,lo,hi)>800)return false;
+  let back=false;for(let i=Math.max(1,lo-2);i<=Math.min(old.length-2,hi+2);i++)back=back||uTurnish(old,i);
+  const rest=old.filter((_,i)=>i<lo||i>hi);
+  return back&&now.every(p=>offLine(p,rest)<=near);
+}
+const cumLen=(l,a,b)=>lineLen(l.slice(a,b+1));
+async function rebuildRoute(r,stop){
+  const hasEle=r.totalGain>0,L=r.ll.map((p,i)=>hasEle?[p[0],p[1],r.ele[i]]:[p[0],p[1]]);
+  const n=L.length,near=Math.min(150,40+r.total/n/2),parts=[];let fresh=0;
+  const section=async(a,b)=>{
+    const old=L.slice(a,b+1),len=r.cum[b]-r.cum[a];
+    if(stop())throw new Error('stopped');
+    if(len>30)for(const p of ['moped','fastbike']){
+      try{const c=fromBrouter(await brouter(L[a],L[b],p,6));if(c.length>1&&sameRoad(old,c,near)){parts.push(c);fresh+=len;return}}
+      catch(e){if(!e.noRoute)throw e}
+    }
+    if(b-a>=2&&len>1200){
+      let m=a+1;while(m<b-1&&r.cum[m]-r.cum[a]<len/2)m++;
+      await section(a,m);await section(m,b);
+    }else parts.push(old);
+  };
+  let a=0;
+  while(a<n-1){
+    let b=a+1;while(b<n-1&&r.cum[b]-r.cum[a]<4000)b++;
+    // don't cut in the middle of a detour
+    const messy=k=>{for(let i=k;i>0&&r.cum[k]-r.cum[i]<500;i--)if(uTurnish(L,i))return true;for(let i=k;i<n-1&&r.cum[i]-r.cum[k]<500;i++)if(uTurnish(L,i))return true;return false};
+    while(b<n-1&&r.cum[b]-r.cum[a]<7000&&messy(b))b++;
+    if(r.total-r.cum[b]<500)b=n-1;
+    await section(a,b);a=b;
+  }
+  return fresh?(await finishRoute(joinParts(parts))).r:null;
+}
+const needsUpdate=it=>!it.up&&!it.route.hints;
+let updating=false;
+async function updateOldRoutes(){
+  if(updating||watchId!=null||cr)return;
+  updating=true;let done=0;
+  try{
+    const list=(await listRoutes()).filter(needsUpdate);
+    const cur=lastId();list.sort((a,b)=>(b.id===cur)-(a.id===cur)||b.added-a.added);
+    const busy=()=>watchId!=null||!!cr;                // never touch a route during a ride
+    for(const it of list){
+      msg(`מעדכן מסלולים שמורים (${done+1}/${list.length}): ${it.name}...`);
+      const r=await rebuildRoute(it.route,busy);
+      if(busy())return;
+      const now=await getRoute(it.id);
+      if(now){                                          // still there (not deleted meanwhile)
+        await tx('readwrite',s=>s.put(r?{...now,route:r,prev:now.route,up:1}:{...now,up:1}));
+        if(r&&lastId()===it.id&&!busy())showRoute(r);
+      }
+      done++;
+      if(!$('sheet').hidden)renderLib();
+    }
+    if(done)msg(`${done===1?'המסלול השמור עודכן':done+' מסלולים שמורים עודכנו'} ✓`);
+  }catch(e){if(watchId==null&&!cr)msg('עדכון המסלולים השמורים ימשיך בפתיחה הבאה של האפליקציה')}
+  finally{updating=false}
+}
+window.addEventListener('online',updateOldRoutes);
 $('lib').onclick=async()=>{await renderLib();$('sheet').hidden=false};
 $('sheetClose').onclick=()=>$('sheet').hidden=true;
 (async()=>{
@@ -322,7 +412,7 @@ $('sheetClose').onclick=()=>$('sheet').hidden=true;
     if(old){setLast(await saveRoute('מסלול שמור',JSON.parse(old)));localStorage.removeItem('route')}
     const id=lastId();if(id){const it=await getRoute(id);if(it)showRoute(it.route)}
   }catch{}
-  resumeRide();
+  resumeRide();updateOldRoutes();
 })();
 
 /* ---------- ride ---------- */
