@@ -157,14 +157,14 @@ async function renderShared(){
 $('file').onchange=async e=>{
   const f=e.target.files[0];if(!f)return;
   try{
-    const r=parseGPX(await f.text());showRoute(r);
+    const r=parseGPX(await f.text());showRoute(r);$('sheet').hidden=true;
     setLast(await saveRoute(f.name.replace(/\.(gpx|xml)$/i,''),r));syncShared();
-  }catch(err){msg(err.message)}
+  }catch(err){msg(err.message);if(!$('sheet').hidden)alert('הקובץ לא נטען: '+err.message)}
   e.target.value='';
 };
 async function renderLib(){
   const items=(await listRoutes()).sort((a,b)=>b.added-a.added),box=$('list');
-  box.innerHTML=items.length?'':'<div class="empty">אין מסלולים שמורים. טען קובץ GPX.</div>';
+  box.innerHTML=items.length?'':'<div class="empty">אין מסלולים שמורים במכשיר הזה.</div>';
   items.forEach(it=>{
     const d=document.createElement('div');d.className='item';
     const n=document.createElement('div');n.className='name';
