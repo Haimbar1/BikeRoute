@@ -1,4 +1,4 @@
-const VER='v16'; // raise with every change: open apps compare it and offer to refresh
+const VER='v17'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -618,6 +618,11 @@ function firstPass(p,from){
   }
   return b;
 }
+// the ridden line is drawn where the rider is shown, not where a rough fix fell
+function addTrail(q){
+  const l=trail.getLatLngs(),e=l[l.length-1];
+  if(!e||hav([e.lat,e.lng],q)>3)trail.addLatLng(q);
+}
 // A weak fix can be hundreds of meters to the side. On the route the rider stays on the road: moved
 // on at the last known speed and pulled only gently towards the weak fix. Off the route the arrow
 // moves only part of the way to it.
@@ -641,6 +646,7 @@ function weakFix(p,acc){
       }
       S.onRoute=true;$('warn').hidden=true;
       S.estT=fixAt;S.at=pointAt(route,S.est);
+      addTrail(S.at);
       if(S.est<route.total-10)dir=bearing(S.at,pointAt(route,S.est+40));
       $('left').textContent=((route.total-S.est)/1000).toFixed(1);
       $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,S.est)));
@@ -667,6 +673,11 @@ function onPos(pos){
     const d=hav(S.last,p),dt=Math.max(1,(fixAt-S.lastT)/1000);
     if(d>100&&d/dt>MAX_SPEED&&(S.odd=(S.odd||0)+1)<=8)acc=Math.max(d,GOOD_ACC+1);
   }
+  // no speed = not from the satellites (cell towers / Wi-Fi), so its claimed accuracy can't be trusted
+  if(acc<=GOOD_ACC&&c.speed==null&&route){
+    const m=closestOn(p,0,route.total);
+    if(m&&m.d>20&&m.d<=150)acc=Math.max(m.d,GOOD_ACC+1);
+  }
   if(acc>GOOD_ACC){
     msg(c.accuracy>1000||fixAt-Math.max(goodAt,rideAt)>60000
       ?`הטלפון נותן מיקום גס (${Math.round(acc)} מ'). בהגדרות: להפעיל "מיקום מדויק" לדפדפן ולכבות חיסכון בסוללה`
@@ -677,7 +688,7 @@ function onPos(pos){
   goodAt=S.lastT=fixAt;S.odd=0;S.v=c.speed>0?c.speed:0;msg(noWake?NO_WAKE:'');
   if(S.last){
     const d=hav(S.last,p);
-    if(d>3){S.dist+=Math.max(0,d-(S.weakD||0));S.weakD=0;trail.addLatLng(p);}            // ignore GPS jitter
+    if(d>3){S.dist+=Math.max(0,d-(S.weakD||0));S.weakD=0;}            // ignore GPS jitter
     if(c.altitude!=null&&!S.onRoute){                              // climb with 3m hysteresis
       S.altSm=S.altSm==null?c.altitude:S.altSm*.8+c.altitude*.2;
       if(S.altRef==null)S.altRef=S.altSm;
@@ -716,7 +727,7 @@ function onPos(pos){
   updateDir(c,p,n);
   // on the route, within what the GPS can be off by: show the rider on the road itself
   const at=n&&n.d<=Math.min(GRADE_MAX_OFF,Math.max(20,acc))?pointAt(route,n.pos):p;
-  S.at=at;showMe(at);
+  S.at=at;addTrail(at);showMe(at);
   if(following)follow(at);
   if(Date.now()-savedAt>5000)saveRide();
 }
