@@ -1,4 +1,4 @@
-const VER='v19'; // raise with every change: open apps compare it and offer to refresh
+const VER='v20'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,zoomSnap:.25,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -625,28 +625,47 @@ function closestOn(p,from,to){
   return best;
 }
 // Back on the route after losing it: near the last known spot, no further than could be ridden since.
-function reacquire(p){
-  if(S.pos==null)return firstPass(p,0,route.total);
+function reacquire(p,acc){
+  // nothing known yet: a rough fix can fall nearer to the way back than to the road the rider is on
+  if(S.pos==null)return firstPass(p,0,route.total,Math.max(30,acc*.7));
   const since=S.estT?(fixAt-S.estT)/1000:0;
   return firstPass(p,Math.max(0,S.pos-1000),Math.min(route.total,S.pos+2000+12*since));
 }
 // The same on a part of the route, taking the first time the route passes there (out-and-back roads).
-function firstPass(p,from,to){
+function firstPass(p,from,to,slack=30){
   const b=closestOn(p,from,to);if(!b)return null;
   for(let d=from;d<b.pos;d+=200){
     const m=closestOn(p,d,Math.min(b.pos,d+200));
-    if(m&&m.d<=b.d+30)return closestOn(p,Math.max(from,m.pos-200),Math.min(route.total,m.pos+200));
+    if(m&&m.d<=b.d+slack)return closestOn(p,Math.max(from,m.pos-200),Math.min(route.total,m.pos+200));
   }
   return b;
 }
-// How fast the weak fixes move along the route (m/s, over the last minute): without it the arrow
-// trails behind the rider. Until there are enough of them, the last real speed.
-function weakSpeed(pos){
-  const h=S.hist=(S.hist||[]).filter(x=>fixAt-x[0]<60000);h.push([fixAt,pos]);
-  if(h.length<4||fixAt-h[0][0]<20000)return fixAt-goodAt<60000?S.v||0:0;
-  let mt=0,mp=0,a=0,b=0;h.forEach(x=>{mt+=x[0]/h.length;mp+=x[1]/h.length});
-  h.forEach(x=>{a+=(x[0]-mt)*(x[1]-mp);b+=(x[0]-mt)**2});
-  return b?Math.min(20,Math.max(0,a/b*1000)):0;
+// Where the rider is along the route and how fast, worked out from all the fixes so far (a Kalman
+// filter on [position, speed]): each one counts by its accuracy, so rough fixes barely shift the arrow
+// and it moves on at the speed they show together. Starts from an ordinary riding speed.
+const RIDE_V=5.5,V_DRIFT=.02,SD_K=.6;   // m/s; how freely the speed changes (m²/s³); the claimed accuracy is a radius, along the road the error is smaller
+function track(pos,sd){
+  const k=S.kf,dt=k?(fixAt-k.t)/1000:0;
+  if(!k||dt>300||dt<0){S.kf={t:fixAt,x:pos,v:RIDE_V,a:sd*sd,b:0,c:9};return S.kf}
+  // on to now ...
+  k.x+=k.v*dt;k.a+=2*k.b*dt+k.c*dt*dt+V_DRIFT*dt**3/3;k.b+=k.c*dt+V_DRIFT*dt*dt/2;k.c+=V_DRIFT*dt;k.t=fixAt;
+  // ... and towards the new fix
+  const s=k.a+sd*sd,g=k.a/s,h=k.b/s,e=pos-k.x;
+  k.x+=g*e;k.v+=h*e;k.c-=h*k.b;k.b*=1-g;k.a*=1-g;
+  k.v=Math.min(20,Math.max(0,k.v));k.x=Math.min(route.total,Math.max(0,k.x));
+  return k;
+}
+// known well enough to show?
+const trackedSpeed=()=>S.kf&&S.kf.c<4?S.kf.v:null;
+const showSpeed=(v,real)=>{$('speed').textContent=v==null?'--':(v*3.6).toFixed(real?1:0)};   // a whole number when it's only worked out
+// Grade of the road around a spot on the route, from `back` meters behind it to `ahead` meters on
+// (shifted inward at the ends), lightly smoothed. null = the rider isn't on the route.
+function showGrade(pos,back,ahead){
+  const len=back+ahead,a=pos==null?0:Math.max(0,Math.min(pos-back,route.total-len)),b=pos==null?0:Math.min(route.total,a+len);
+  if(b-a<30){S.grade=null;$('grade').textContent='--';return}
+  const g=(along(route.ele,b)-along(route.ele,a))/(b-a)*100;
+  S.grade=S.grade==null?g:S.grade*.5+g*.5;
+  $('grade').textContent=S.grade.toFixed(1);
 }
 // the ridden line is drawn where the rider is shown, not where a rough fix fell
 // (and along the road between two spots on the route, not straight across its bends)
@@ -667,13 +686,11 @@ function weakFix(p,acc){
   // only a recent good fix can tell that the rider really left the route; otherwise keep looking for it
   if(route&&(S.est!=null||fixAt-goodAt>120000)){
     const first=S.est==null,dt=first?0:Math.max(0,(fixAt-S.estT)/1000);
-    const m=first?reacquire(p):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
+    const m=first?reacquire(p,acc):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
     if(m&&m.d<=(S.pos!=null&&S.dist>0?WEAK_OFF:Math.max(WEAK_START,acc*3))){
-      if(first){S.est=m.pos;S.hist=[]}
-      else{
-        const go=S.est+weakSpeed(m.pos)*Math.min(dt,15);
-        S.est=Math.min(route.total,Math.max(0,go+(m.pos-go)*Math.min(.6,40/Math.max(acc,m.d)*Math.max(1,dt/2))));
-      }
+      if(first)S.kf=null;
+      else if(!S.kf)S.kf={t:S.estT,x:S.est,v:RIDE_V,a:250**2,b:0,c:9};   // a ride begun in an older version
+      S.est=track(m.pos,Math.max(acc,m.d,60)*SD_K).x;
       // with no good fix at all, the ride's distance and climb come from the progress along the route
       if(first&&!S.onRoute)S.pos=S.est;
       else if(S.est>S.pos){
@@ -686,6 +703,7 @@ function weakFix(p,acc){
       if(S.est<route.total-10)dir=bearing(S.at,pointAt(route,S.est+40));
       $('left').textContent=((route.total-S.est)/1000).toFixed(1);
       $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,S.est)));
+      showSpeed(trackedSpeed());showGrade(S.est,100,100);   // a longer stretch: the spot itself is rough
       updateGuidance(S.est);
       showMe(S.at,true);if(following)follow(S.at);
       if(fixAt-savedAt>5000)saveRide();
@@ -718,10 +736,10 @@ function onPos(pos){
     msg(c.accuracy>1000||fixAt-Math.max(goodAt,rideAt)>60000
       ?`הטלפון נותן מיקום גס (${Math.round(acc)} מ'). בהגדרות: להפעיל "מיקום מדויק" לדפדפן ולכבות חיסכון בסוללה`
       :`אות GPS חלש (דיוק ${Math.round(acc)} מ')`);
-    if(fixAt-goodAt>=5000){$('speed').textContent='--';weakFix(p,acc)}   // the speed isn't known, it's not 0
+    if(fixAt-goodAt>=5000){showSpeed(null);if(route)showGrade(null);weakFix(p,acc)}   // not known (it's not 0), unless weakFix can tell
     return;
   }
-  goodAt=S.lastT=fixAt;S.odd=0;S.hist=[];S.v=c.speed>0?c.speed:0;msg(noWake?NO_WAKE:'');
+  goodAt=S.lastT=fixAt;S.odd=0;msg(noWake?NO_WAKE:'');
   if(S.last){
     const d=hav(S.last,p);
     if(d>3){S.dist+=Math.max(0,d-(S.weakD||0));S.weakD=0;}            // ignore GPS jitter
@@ -733,8 +751,7 @@ function onPos(pos){
     }
   }
   S.last=p;
-  const kmh=c.speed!=null&&c.speed>=0?c.speed*3.6:0;
-  $('speed').textContent=kmh.toFixed(1);
+  let v=c.speed!=null&&c.speed>=0?c.speed:null;
   $('dist').textContent=(S.dist/1000).toFixed(1);
   let n=null;
   if(route){
@@ -748,17 +765,16 @@ function onPos(pos){
     S.onRoute=on;if(on)S.altSm=S.altRef=null;
     $('left').textContent=Math.max(0,(route.total-n.pos)/1000).toFixed(1);
     $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,n.pos)));
-    // grade of the road under the rider: 40m behind to 60m ahead (shifted inward at the ends), lightly smoothed
-    const a=Math.max(0,Math.min(n.pos-40,route.total-100)),b=Math.min(route.total,a+100);
-    if(n.d<GRADE_MAX_OFF&&b-a>=30){
-      const g=(along(route.ele,b)-along(route.ele,a))/(b-a)*100;
-      S.grade=S.grade==null?g:S.grade*.5+g*.5;
-      $('grade').textContent=S.grade.toFixed(1);
-    }else{S.grade=null;$('grade').textContent='--'}
+    const near=n.d<GRADE_MAX_OFF;
+    showGrade(near?n.pos:null,40,60);
+    if(!near)S.kf=null;
+    else if(v!=null)S.kf={t:fixAt,x:n.pos,v,a:acc*acc,b:0,c:.25};   // the satellites' own speed
+    else{track(n.pos,Math.max(acc,30));v=trackedSpeed()}
     $('warn').hidden=n.d<OFF_ROUTE;
     updateGuidance(n.pos);
     S.est=n.d<GRADE_MAX_OFF?n.pos:null;S.estT=fixAt;
   }else{S.onRoute=false;S.est=null}
+  showSpeed(v,c.speed!=null);
   $('climb').textContent=Math.round(S.climb);
   updateDir(c,p,n);
   // on the route, within what the GPS can be off by: show the rider on the road itself
@@ -1134,12 +1150,15 @@ if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js?v='+VER)
 /* ---------- a new version is out: offer to refresh (a ride goes on after the reload) ---------- */
 async function checkVersion(){
   if(!$('update').hidden||document.visibilityState!=='visible')return;
+  const stop=new AbortController(),late=setTimeout(()=>stop.abort(),15000);
   try{
-    const r=await fetch('app.js?check='+Date.now(),{cache:'no-store'});if(!r.ok)return;
-    const v=(await r.text()).match(/^const VER='([^']+)'/);
+    const r=await fetch('app.js?check='+Date.now(),{cache:'no-store',signal:stop.signal});if(!r.ok)return;
+    // the version is in the first line: don't download the rest
+    const v=new TextDecoder().decode((await r.body.getReader().read()).value).match(/^const VER='([^']+)'/);
     if(v&&v[1]!==VER)$('update').hidden=false;
   }catch{}                                             // no reception: next time
+  finally{clearTimeout(late);stop.abort()}
 }
 $('update').onclick=()=>{saveRide();location.reload()};
-checkVersion();setInterval(checkVersion,5*60e3);
+checkVersion();setInterval(checkVersion,30e3);
 document.addEventListener('visibilitychange',checkVersion);window.addEventListener('online',checkVersion);
