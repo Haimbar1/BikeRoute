@@ -13,7 +13,7 @@ html,body{margin:0;height:100%;overflow:hidden;overscroll-behavior:none;touch-ac
 #climbCard{position:absolute;z-index:1000;left:8px;right:8px;bottom:calc(var(--bar,72px) + 8px);background:#111827ee;border-radius:12px;padding:8px 10px}
 #climbTxt{font-weight:700;font-size:15px}
 #climbTxt2{font-size:12px;opacity:.75;margin-bottom:4px}
-#climbCv{width:100%;height:64px;display:block;border-radius:6px;background:#1f2937}
+#climbCv{width:100%;height:84px;display:block;border-radius:6px;background:#1f2937}
 body.creating #turn,body.creating #climbCard{display:none}
 .tm{width:34px;height:34px;border-radius:50%;background:#f59e0b;color:#111;border:3px solid #fff;font-size:20px;font-weight:900;display:flex;align-items:center;justify-content:center;box-shadow:0 0 8px #000a}
 #warn{position:absolute;z-index:1000;top:calc(var(--top,104px) + var(--turn,0px) + 8px);left:50%;transform:translateX(-50%);background:#dc2626;padding:8px 16px;border-radius:20px;font-weight:700}
@@ -42,10 +42,15 @@ body.creating #turn,body.creating #climbCard{display:none}
 .creating #map{cursor:crosshair}
 .pt{width:22px;height:22px;border-radius:50%;background:#2563eb;color:#fff;border:2px solid #fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center}
 .leaflet-top.leaflet-left{top:calc(var(--top,104px) + var(--turn,0px))}
-.me{width:18px;height:18px;border-radius:50%;background:#2563eb;border:3px solid #fff;box-shadow:0 0 8px #000a}
+.me{width:18px;height:18px;margin:8px;border-radius:50%;background:#2563eb;border:3px solid #fff;box-shadow:0 0 8px #000a}
 #sheet .acts{display:flex;gap:8px;max-width:480px;margin-bottom:6px}
 .btn.load{background:#2563eb}
 label.btn{cursor:pointer}
 #sheet .sub{margin:14px 0 2px}
 .note{font-size:12px;opacity:.7}
 .me.weak{background:#2563eb66;border-style:dashed}
+.me.arrow{width:34px;height:34px;margin:0;border:0;border-radius:0;box-shadow:none;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 34 34'%3E%3Cpath d='M17 3 29 30 17 24 5 30Z' fill='%232563eb' stroke='%23fff' stroke-width='3' stroke-linejoin='round'/%3E%3C/svg%3E") center/contain no-repeat;filter:drop-shadow(0 0 3px #000a)}
+.me.arrow.weak{opacity:.5}
+#follow{position:absolute;z-index:1000;right:10px;bottom:calc(var(--bar,72px) + var(--card,0px) + 28px);width:52px;height:52px;border:0;border-radius:50%;background:#fff;color:#374151;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px #0008}
+#follow.on{color:#2563eb}
+.creating #follow{display:none}

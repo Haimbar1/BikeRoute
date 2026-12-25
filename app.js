@@ -1,5 +1,5 @@
 const $=id=>document.getElementById(id);
-const map=L.map('map',{zoomControl:false}).setView([32.08,34.78],13);
+const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
   'רחובות':L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Tiles © Esri'}),
   'לוויין':L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Tiles © Esri'})
@@ -345,14 +345,14 @@ function startCreate(){
   $('sheet').hidden=true;$('creator').hidden=false;$('bar').hidden=true;
   document.body.classList.add('creating');
   cr={layer:L.layerGroup().addTo(map)};crReset();
-  following=false;$('follow').classList.remove('on');
+  setFollow(false);turnMap(0);
   map.on('click',crAdd);
   // start building where the rider is
   const here=p=>{if(cr&&!cr.pts.length)map.setView(p,Math.max(map.getZoom(),15))};
   if(meMarker){const l=meMarker.getLatLng();here([l.lat,l.lng])}
   else if(navigator.geolocation)navigator.geolocation.getCurrentPosition(pos=>{
     const p=[pos.coords.latitude,pos.coords.longitude];
-    if(!meMarker)meMarker=L.marker(p,{icon:L.divIcon({className:'',html:'<div class="me"></div>',iconSize:[18,18]}),zIndexOffset:1000}).addTo(map);
+    if(watchId==null)showMe(p);
     here(p);
   },()=>msg('לא ניתן לאתר את המיקום שלך'),{enableHighAccuracy:true,timeout:10000,maximumAge:60000});
 }
@@ -540,9 +540,54 @@ function along(arr,d){
 }
 // keep the rider in the middle of the visible map, at whatever zoom the rider chose
 function centerOn(p,z=map.getZoom()){
+  const b=rad(map.getBearing?map.getBearing():0);
   const top=$('stats').offsetHeight+($('turn').hidden?0:$('turn').offsetHeight+8);
   const bot=$('bar').offsetHeight+($('climbCard').hidden?0:$('climbCard').offsetHeight+8);
-  map.setView(map.unproject(map.project(p,z).add([0,(bot-top)/2]),z),z,{animate:true});
+  map.setView(map.unproject(map.project(p,z).add([Math.sin(b)*(bot-top)/2,Math.cos(b)*(bot-top)/2]),z),z,{animate:true});
+}
+// The rider on the map: a dot, or an arrow once the direction of travel is known.
+let dir=null;
+function showMe(p,weak){
+  if(!meMarker)meMarker=L.marker(p,{icon:L.divIcon({className:'',html:'<div class="me"></div>',iconSize:[34,34]}),zIndexOffset:1000}).addTo(map);
+  meMarker.setLatLng(p);
+  const el=meMarker.getElement();if(el)el.firstChild.classList.toggle('weak',!!weak);
+  aimMe();
+}
+function aimMe(){
+  const el=meMarker&&meMarker.getElement();if(!el)return;
+  el.firstChild.classList.toggle('arrow',dir!=null);
+  el.firstChild.style.transform=dir==null?'':`rotate(${dir+(map.getBearing?map.getBearing():0)}deg)`;
+}
+map.on('rotate',aimMe);
+const angle=(a,b)=>Math.abs(((a-b+540)%360+360)%360-180);
+// Which way the rider is going: along the road ahead when riding the route, else by the GPS.
+// The road is steadier than the GPS, but it's used only when the rider really goes that way.
+function updateDir(c,p,n){
+  let gps=c.speed>1.5&&c.heading!=null&&!isNaN(c.heading)?c.heading:null;
+  if(!S.from)S.from=p;
+  else if(hav(S.from,p)>10){if(gps==null)gps=bearing(S.from,p);S.from=p}
+  const ref=gps??dir;
+  if(n&&n.d<GRADE_MAX_OFF&&n.pos<route.total-10){
+    const road=bearing(pointAt(route,n.pos),pointAt(route,n.pos+40));
+    if(ref==null||angle(road,ref)<=60){dir=road;return}
+  }
+  if(gps!=null)dir=gps;
+}
+const TURN_MS=350;
+// turn the map so that `up` (degrees from north) is at the top
+function turnMap(up){
+  if(!map.setBearing)return false;
+  const to=((-up)%360+360)%360;
+  if(angle(to,map.getBearing())<(up?6:.1))return false;      // no shaking on small changes
+  map.setBearing(to,{animate:true,duration:TURN_MS/1000});
+  return true;
+}
+// centre on the rider with the direction of travel up
+let recentre=null;
+function follow(p,z){
+  clearTimeout(recentre);
+  const go=()=>{if(following)centerOn(p,z)};
+  if(dir!=null&&turnMap(dir))recentre=setTimeout(go,TURN_MS+50);else go();
 }
 const GOOD_ACC=50;   // meters: good enough to measure with
 const MAX_ACC=300;   // beyond this the spot is too far off to show at all
@@ -558,10 +603,8 @@ function onPos(pos){
       :`אות GPS חלש (דיוק ${Math.round(c.accuracy)} מ')`);
     if(c.accuracy>MAX_ACC||Date.now()-goodAt<5000)return;
   }else{goodAt=Date.now();msg(noWake?NO_WAKE:'')}
-  if(!meMarker)meMarker=L.marker(p,{icon:L.divIcon({className:'',html:'<div class="me"></div>',iconSize:[18,18]}),zIndexOffset:1000}).addTo(map);
-  meMarker.setLatLng(p);
-  const dot=meMarker.getElement();if(dot)dot.firstChild.classList.toggle('weak',weak);
-  if(weak){if(following)centerOn(p);return}
+  showMe(p,weak);
+  if(weak){if(following)follow(p);return}
   if(S.last){
     const d=hav(S.last,p);
     if(d>3){S.dist+=d;trail.addLatLng(p);}            // ignore GPS jitter
@@ -576,8 +619,9 @@ function onPos(pos){
   const kmh=c.speed!=null&&c.speed>=0?c.speed*3.6:0;
   $('speed').textContent=kmh.toFixed(1);
   $('dist').textContent=(S.dist/1000).toFixed(1);
+  let n=null;
   if(route){
-    const n=nearest(p,c.speed>1.5?c.heading:null);
+    n=nearest(p,c.speed>1.5?c.heading:null);
     // on the route, count its own climb (GPS altitude is noisy and adds climb that isn't there)
     const on=n.d<GRADE_MAX_OFF&&route.totalGain>0;
     if(on&&S.onRoute&&S.pos!=null){
@@ -598,7 +642,8 @@ function onPos(pos){
     updateGuidance(n.pos);
   }else S.onRoute=false;
   $('climb').textContent=Math.round(S.climb);
-  if(following)centerOn(p);
+  updateDir(c,p,n);aimMe();
+  if(following)follow(p);
   if(Date.now()-savedAt>5000)saveRide();
 }
 /* ---------- guidance: off-route alert, next turn, next climb ---------- */
@@ -718,17 +763,22 @@ function drawClimb(c,pos){
   const W=cv.clientWidth,H=cv.clientHeight;if(!W||!H)return;
   cv.width=W*dpr;cv.height=H*dpr;ctx.scale(dpr,dpr);
   const p=c.prof,n=p.length,min=Math.min(...p),max=Math.max(...p),rng=Math.max(1,max-min);
-  const x=k=>k/(n-1)*W,y=v=>H-2-(v-min)/rng*(H-16);
+  const x=k=>k/(n-1)*W,y=v=>H-2-(v-min)/rng*(H-32);
   for(let k=0;k<n-1;k++){
     const a=Math.max(0,k-2),b=Math.min(n-1,k+2);
     const g=Math.max(0,(p[b]-p[a])/((b-a)*25)*100);
     ctx.fillStyle=`hsl(${120-Math.min(g,12)/12*120},75%,45%)`;
     ctx.beginPath();ctx.moveTo(x(k),H);ctx.lineTo(x(k),y(p[k]));ctx.lineTo(x(k+1)+0.5,y(p[k+1]));ctx.lineTo(x(k+1)+0.5,H);ctx.closePath();ctx.fill();
   }
-  if(pos>=c.startCum){
-    const px=Math.min(1,(pos-c.startCum)/(c.endCum-c.startCum))*W;
-    ctx.fillStyle='#fff';ctx.fillRect(px-1,0,2,H);
-  }
+  // "you are here": an arrow standing on the slope, the part already climbed dimmed. Before the
+  // climb it waits at the start, pointing into it.
+  const f=Math.min(1,Math.max(0,(pos-c.startCum)/(c.endCum-c.startCum)))*(n-1),k0=Math.min(n-2,Math.floor(f));
+  const px=f/(n-1)*W,py=y(p[k0]+(p[k0+1]-p[k0])*(f-k0)),ax=Math.min(W-9,Math.max(9,px));
+  ctx.fillStyle='#111827a6';ctx.fillRect(0,0,px,H);
+  ctx.beginPath();
+  if(pos<c.startCum){ctx.moveTo(16,py-8);ctx.lineTo(3,py-16);ctx.lineTo(3,py)}
+  else{ctx.moveTo(px,py-1);ctx.lineTo(ax-8,py-15);ctx.lineTo(ax+8,py-15)}
+  ctx.closePath();ctx.lineWidth=3;ctx.lineJoin='round';ctx.strokeStyle='#fff';ctx.stroke();ctx.fillStyle='#2563eb';ctx.fill();
   ctx.fillStyle='#fff';ctx.font='11px system-ui';
   ctx.textAlign='left';ctx.fillText(`\u2066${Math.round(max)}\u2069 מ'`,4,11);
   ctx.textAlign='right';ctx.fillText(`${(c.len/1000).toFixed(1)} ק"מ`,W-4,11);
@@ -782,7 +832,7 @@ async function startRide(old){
   if(!navigator.geolocation)return msg('אין תמיכה ב-GPS');
   S=old?old.S:{dist:0,climb:0,altSm:null,altRef:null,last:null,idx:null,pos:null,onRoute:false,grade:null,t0:Date.now()};
   trail.setLatLngs(old?old.trail||[]:[]);
-  setFollow(true);
+  setFollow(true);dir=null;S.from=null;
   if(S.last)centerOn(S.last,16);else map.setZoom(16);
   goodAt=0;denied=false;watchGPS();
   timer=setInterval(()=>{$('time').textContent=fmtT((Date.now()-S.t0)/1000);checkGPS()},1000);
@@ -825,6 +875,7 @@ function stopRide(){
   try{wakeLock&&wakeLock.release()}catch{}
   wakeLock=null;
   $('go').textContent='התחל רכיבה';$('go').classList.remove('stop');
+  dir=null;turnMap(0);aimMe();
   hideGuidance();$('warn').hidden=true;
   msg(`סיכום: ${(S.dist/1000).toFixed(2)} ק"מ, ${Math.round(S.climb)} מ' טיפוס, ${$('time').textContent}`);
 }
@@ -835,11 +886,21 @@ document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='visible'&&watchId!=null){if(!denied)watchGPS();keepAwake()}
 });
 function setFollow(on){following=on;$('follow').classList.toggle('on',on)}
-$('follow').onclick=()=>{setFollow(!following);if(following&&S&&S.last)centerOn(S.last,Math.max(map.getZoom(),16))};
+// back to the rider; with no ride going on, find where we are first
+$('follow').onclick=()=>{
+  const z=Math.max(map.getZoom(),16);
+  if(watchId!=null){setFollow(true);if(meMarker){const l=meMarker.getLatLng();follow([l.lat,l.lng],z)}else msg('מחפש אות GPS...');return}
+  if(!navigator.geolocation)return msg('אין תמיכה ב-GPS');
+  msg('מחפש את המיקום שלך...');
+  navigator.geolocation.getCurrentPosition(pos=>{
+    if(watchId!=null||cr)return;
+    const p=[pos.coords.latitude,pos.coords.longitude];msg();showMe(p);centerOn(p,z);
+  },()=>msg('לא ניתן לאתר את המיקום שלך'),{enableHighAccuracy:true,timeout:10000,maximumAge:10000});
+};
 // moving the map by hand stops following; during a ride it comes back after 20 quiet seconds
 let back=null;
 const REFOLLOW_MS=20000;
-const later=()=>{clearTimeout(back);back=setTimeout(()=>{if(watchId!=null&&!cr&&!following){setFollow(true);if(S.last)centerOn(S.last)}},REFOLLOW_MS)};
+const later=()=>{clearTimeout(back);back=setTimeout(()=>{if(watchId!=null&&!cr&&!following){setFollow(true);if(S.last)follow(S.last)}},REFOLLOW_MS)};
 map.on('dragstart',()=>{setFollow(false);later()});
 map.on('dragend zoomend',()=>{if(!following)later()});
 
