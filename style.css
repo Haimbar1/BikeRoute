@@ -48,3 +48,4 @@ body.creating #turn,body.creating #climbCard{display:none}
 label.btn{cursor:pointer}
 #sheet .sub{margin:14px 0 2px}
 .note{font-size:12px;opacity:.7}
+.me.weak{background:#2563eb66;border-style:dashed}

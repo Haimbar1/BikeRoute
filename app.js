@@ -544,12 +544,24 @@ function centerOn(p,z=map.getZoom()){
   const bot=$('bar').offsetHeight+($('climbCard').hidden?0:$('climbCard').offsetHeight+8);
   map.setView(map.unproject(map.project(p,z).add([0,(bot-top)/2]),z),z,{animate:true});
 }
+const GOOD_ACC=50;   // meters: good enough to measure with
+const MAX_ACC=300;   // beyond this the spot is too far off to show at all
+let fixAt=0,goodAt=0,watchAt=0,denied=false;
 function onPos(pos){
   const c=pos.coords,p=[c.latitude,c.longitude];
-  if(c.accuracy>50)return msg('אות GPS חלש...');
-  msg();
+  fixAt=Date.now();
+  // A weak fix still shows where the rider is (dropping it froze the map until the next good one),
+  // but it's too rough for distance, climb and guidance: those catch up on the next good fix.
+  const weak=c.accuracy>GOOD_ACC;
+  if(weak){
+    msg(c.accuracy>1000?'המיקום גס מאוד. בהגדרות הטלפון: לאפשר "מיקום מדויק" לדפדפן'
+      :`אות GPS חלש (דיוק ${Math.round(c.accuracy)} מ')`);
+    if(c.accuracy>MAX_ACC||Date.now()-goodAt<5000)return;
+  }else{goodAt=Date.now();msg(noWake?NO_WAKE:'')}
   if(!meMarker)meMarker=L.marker(p,{icon:L.divIcon({className:'',html:'<div class="me"></div>',iconSize:[18,18]}),zIndexOffset:1000}).addTo(map);
   meMarker.setLatLng(p);
+  const dot=meMarker.getElement();if(dot)dot.firstChild.classList.toggle('weak',weak);
+  if(weak){if(following)centerOn(p);return}
   if(S.last){
     const d=hav(S.last,p);
     if(d>3){S.dist+=d;trail.addLatLng(p);}            // ignore GPS jitter
@@ -772,26 +784,55 @@ async function startRide(old){
   trail.setLatLngs(old?old.trail||[]:[]);
   setFollow(true);
   if(S.last)centerOn(S.last,16);else map.setZoom(16);
-  watchId=navigator.geolocation.watchPosition(onPos,e=>msg('שגיאת GPS: '+e.message),{enableHighAccuracy:true,maximumAge:0,timeout:20000});
-  timer=setInterval(()=>$('time').textContent=fmtT((Date.now()-S.t0)/1000),1000);
+  goodAt=0;denied=false;watchGPS();
+  timer=setInterval(()=>{$('time').textContent=fmtT((Date.now()-S.t0)/1000);checkGPS()},1000);
   $('go').textContent='סיים רכיבה';$('go').classList.add('stop');
   saveRide();
-  try{wakeLock=await navigator.wakeLock.request('screen')}catch{}
+  keepAwake();
+}
+function watchGPS(){
+  if(watchId!=null)navigator.geolocation.clearWatch(watchId);
+  watchAt=fixAt=Date.now();
+  watchId=navigator.geolocation.watchPosition(onPos,e=>{
+    denied=e.code===1;
+    msg(denied?'אין הרשאת מיקום. צריך לאפשר מיקום לאתר בהגדרות הטלפון':'מחפש אות GPS...');
+  },{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+}
+// The phone can silently stop sending positions (after the screen was off, or another app was open):
+// ask again when nothing came for a while.
+const SILENT_MS=20000;
+function checkGPS(){
+  if(watchId==null||document.visibilityState!=='visible')return;
+  if(!denied&&Date.now()-Math.max(fixAt,watchAt)>SILENT_MS){watchGPS();msg('מחפש אות GPS...')}
+  if(Date.now()-wakeTry>10000)keepAwake();
+}
+// A web page gets no GPS while the screen is off, so the screen must stay on for the whole ride.
+const NO_WAKE='המסך עלול להיכבות ואז ה-GPS נעצר. כדאי לכבות "חיסכון בסוללה"';
+let noWake=false,wakeTry=0;
+async function keepAwake(){
+  if(watchId==null||document.visibilityState!=='visible'||(wakeLock&&!wakeLock.released))return;
+  wakeTry=Date.now();
+  try{
+    const w=await navigator.wakeLock.request('screen');
+    if(watchId==null||(wakeLock&&!wakeLock.released))return w.release();   // stopped, or already held
+    wakeLock=w;noWake=false;
+  }catch{noWake=document.visibilityState==='visible'}
 }
 function stopRide(){
   if(!confirm('לסיים את הרכיבה?'))return;
   try{localStorage.removeItem(RIDE_KEY)}catch{}
   navigator.geolocation.clearWatch(watchId);watchId=null;clearInterval(timer);
   try{wakeLock&&wakeLock.release()}catch{}
+  wakeLock=null;
   $('go').textContent='התחל רכיבה';$('go').classList.remove('stop');
   hideGuidance();$('warn').hidden=true;
   msg(`סיכום: ${(S.dist/1000).toFixed(2)} ק"מ, ${Math.round(S.climb)} מ' טיפוס, ${$('time').textContent}`);
 }
 $('go').onclick=()=>watchId==null?startRide():stopRide();
 window.addEventListener('pagehide',saveRide);
-document.addEventListener('visibilitychange',async()=>{
+document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden')saveRide();
-  if(document.visibilityState==='visible'&&watchId!=null){try{wakeLock=await navigator.wakeLock.request('screen')}catch{}}
+  if(document.visibilityState==='visible'&&watchId!=null){if(!denied)watchGPS();keepAwake()}
 });
 function setFollow(on){following=on;$('follow').classList.toggle('on',on)}
 $('follow').onclick=()=>{setFollow(!following);if(following&&S&&S.last)centerOn(S.last,Math.max(map.getZoom(),16))};
