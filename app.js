@@ -1,4 +1,4 @@
-const VER='v18'; // raise with every change: open apps compare it and offer to refresh
+const VER='v19'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,zoomSnap:.25,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -49,7 +49,7 @@ function buildRoute(ll,ele){
   return{ll,ele:sm,cum,gain,total:cum[cum.length-1],totalGain:gain[gain.length-1]};
 }
 function showRoute(r){
-  route=r;if(S){S.idx=null;S.pos=null;S.est=null}
+  route=r;if(S){S.idx=null;S.pos=null;S.est=null;S.tp=null}
   if(routeLayer)routeLayer.remove();
   routeLayer=L.layerGroup([
     L.polyline(r.ll,{color:'#ef4444',weight:6,opacity:.85}),
@@ -607,7 +607,9 @@ function keepCentred(){
 }
 const GOOD_ACC=50;   // meters: good enough to measure with
 const MAX_ACC=300;   // beyond this the spot is too far off to show at all
-const WEAK_OFF=1000; // meters: a weak fix can be this far aside although the phone claims less
+// A weak fix can be a kilometer aside although the phone claims 200 m, so it never takes the rider off
+// the route: only a real GPS fix does. (WEAK_START: how near the route a ride that hasn't begun on it is.)
+const WEAK_OFF=5000,WEAK_START=1000;
 const MAX_SPEED=35;  // m/s
 let fixAt=0,goodAt=0,watchAt=0,rideAt=0,denied=false;
 // the spot on the route closest to p, between two distances along it
@@ -622,9 +624,15 @@ function closestOn(p,from,to){
   }
   return best;
 }
-// The same on the rest of the route, taking the first time the route passes there (out-and-back roads).
-function firstPass(p,from){
-  let b=closestOn(p,from,route.total);if(!b)return null;
+// Back on the route after losing it: near the last known spot, no further than could be ridden since.
+function reacquire(p){
+  if(S.pos==null)return firstPass(p,0,route.total);
+  const since=S.estT?(fixAt-S.estT)/1000:0;
+  return firstPass(p,Math.max(0,S.pos-1000),Math.min(route.total,S.pos+2000+12*since));
+}
+// The same on a part of the route, taking the first time the route passes there (out-and-back roads).
+function firstPass(p,from,to){
+  const b=closestOn(p,from,to);if(!b)return null;
   for(let d=from;d<b.pos;d+=200){
     const m=closestOn(p,d,Math.min(b.pos,d+200));
     if(m&&m.d<=b.d+30)return closestOn(p,Math.max(from,m.pos-200),Math.min(route.total,m.pos+200));
@@ -641,7 +649,13 @@ function weakSpeed(pos){
   return b?Math.min(20,Math.max(0,a/b*1000)):0;
 }
 // the ridden line is drawn where the rider is shown, not where a rough fix fell
-function addTrail(q){
+// (and along the road between two spots on the route, not straight across its bends)
+function addTrail(q,pos){
+  if(pos!=null&&S.tp!=null){
+    if(pos<=S.tp&&S.tp-pos<300)return;                 // a rough fix stepping back a little
+    if(pos-S.tp<5000)for(let i=0;i<route.ll.length;i++)if(route.cum[i]>S.tp&&route.cum[i]<pos)trail.addLatLng(route.ll[i]);
+  }
+  S.tp=pos;
   const l=trail.getLatLngs(),e=l[l.length-1];
   if(!e||hav([e.lat,e.lng],q)>3)trail.addLatLng(q);
 }
@@ -653,12 +667,12 @@ function weakFix(p,acc){
   // only a recent good fix can tell that the rider really left the route; otherwise keep looking for it
   if(route&&(S.est!=null||fixAt-goodAt>120000)){
     const first=S.est==null,dt=first?0:Math.max(0,(fixAt-S.estT)/1000);
-    const m=first?firstPass(p,Math.max(0,(S.pos||0)-1000)):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
-    if(m&&m.d<=Math.max(WEAK_OFF,acc*3)){
+    const m=first?reacquire(p):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
+    if(m&&m.d<=(S.pos!=null&&S.dist>0?WEAK_OFF:Math.max(WEAK_START,acc*3))){
       if(first){S.est=m.pos;S.hist=[]}
       else{
         const go=S.est+weakSpeed(m.pos)*Math.min(dt,15);
-        S.est=Math.min(route.total,Math.max(0,go+(m.pos-go)*Math.min(.6,40/acc*Math.max(1,dt/2))));
+        S.est=Math.min(route.total,Math.max(0,go+(m.pos-go)*Math.min(.6,40/Math.max(acc,m.d)*Math.max(1,dt/2))));
       }
       // with no good fix at all, the ride's distance and climb come from the progress along the route
       if(first&&!S.onRoute)S.pos=S.est;
@@ -668,7 +682,7 @@ function weakFix(p,acc){
       }
       S.onRoute=true;$('warn').hidden=true;
       S.estT=fixAt;S.at=pointAt(route,S.est);
-      addTrail(S.at);
+      addTrail(S.at,S.est);
       if(S.est<route.total-10)dir=bearing(S.at,pointAt(route,S.est+40));
       $('left').textContent=((route.total-S.est)/1000).toFixed(1);
       $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,S.est)));
@@ -698,7 +712,7 @@ function onPos(pos){
   // no speed = not from the satellites (cell towers / Wi-Fi), so its claimed accuracy can't be trusted
   if(acc<=GOOD_ACC&&c.speed==null&&route){
     const m=closestOn(p,0,route.total);
-    if(m&&m.d>20&&m.d<=150)acc=Math.max(m.d,GOOD_ACC+1);
+    if(m&&m.d>20)acc=Math.max(m.d,GOOD_ACC+1);
   }
   if(acc>GOOD_ACC){
     msg(c.accuracy>1000||fixAt-Math.max(goodAt,rideAt)>60000
@@ -749,7 +763,7 @@ function onPos(pos){
   updateDir(c,p,n);
   // on the route, within what the GPS can be off by: show the rider on the road itself
   const at=n&&n.d<=Math.min(GRADE_MAX_OFF,Math.max(20,acc))?pointAt(route,n.pos):p;
-  S.at=at;addTrail(at);showMe(at);
+  S.at=at;addTrail(at,at===p?null:n.pos);showMe(at);
   if(following)follow(at);
   if(Date.now()-savedAt>5000)saveRide();
 }
