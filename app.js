@@ -1,4 +1,4 @@
-const VER='v12'; // raise with every change: open apps compare it and offer to refresh
+const VER='v13'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -49,7 +49,7 @@ function buildRoute(ll,ele){
   return{ll,ele:sm,cum,gain,total:cum[cum.length-1],totalGain:gain[gain.length-1]};
 }
 function showRoute(r){
-  route=r;if(S){S.idx=null;S.pos=null}
+  route=r;if(S){S.idx=null;S.pos=null;S.est=null}
   if(routeLayer)routeLayer.remove();
   routeLayer=L.layerGroup([
     L.polyline(r.ll,{color:'#ef4444',weight:6,opacity:.85}),
@@ -60,6 +60,7 @@ function showRoute(r){
   $('left').textContent=(r.total/1000).toFixed(1);
   $('climbleft').textContent=Math.round(r.totalGain);
   turns=routeTurns(r);climbs=findClimbs(r);hideGuidance();
+  if(watchId!=null)updateGuidance(0);
   msg(`מסלול: ${(r.total/1000).toFixed(1)} ק"מ, טיפוס ${Math.round(r.totalGain)} מ' · ${turns.length} פניות, ${climbs.length} עליות`);
 }
 /* ---------- route library (IndexedDB) ---------- */
@@ -593,20 +594,68 @@ function follow(p,z){
 }
 const GOOD_ACC=50;   // meters: good enough to measure with
 const MAX_ACC=300;   // beyond this the spot is too far off to show at all
-let fixAt=0,goodAt=0,watchAt=0,denied=false;
+const MAX_SPEED=35;  // m/s
+let fixAt=0,goodAt=0,watchAt=0,rideAt=0,denied=false;
+// the spot on the route closest to p, between two distances along it
+function closestOn(p,from,to){
+  const L=route.ll,cum=route.cum,kx=111320*Math.cos(rad(p[0])),ky=110540;let best=null;
+  for(let i=0;i<L.length-1;i++){
+    if(cum[i+1]<from||cum[i]>to)continue;
+    const ax=(L[i][1]-p[1])*kx,ay=(L[i][0]-p[0])*ky,dx=(L[i+1][1]-L[i][1])*kx,dy=(L[i+1][0]-L[i][0])*ky,q=dx*dx+dy*dy;
+    const len=cum[i+1]-cum[i],t=q?Math.min(1,Math.max(0,-(ax*dx+ay*dy)/q)):0;
+    const pos=Math.min(to,Math.max(from,cum[i]+len*t)),u=len?(pos-cum[i])/len:0,d=Math.hypot(ax+dx*u,ay+dy*u);
+    if(!best||d<best.d)best={pos,d};
+  }
+  return best;
+}
+// A weak fix can be hundreds of meters to the side. On the route the rider stays on the road: moved
+// on at the last known speed and pulled only gently towards the weak fix. Off the route the arrow
+// moves only part of the way to it.
+function weakFix(p,acc){
+  if(acc>1000)return;
+  if(route&&(S.est!=null||!S.at)){
+    const first=S.est==null,dt=first?0:Math.max(0,(fixAt-S.estT)/1000);
+    const m=first?closestOn(p,0,route.total):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
+    if(m&&m.d<=acc+100){
+      if(first)S.est=m.pos;
+      else{
+        const go=S.est+(fixAt-goodAt<120000?(S.v||0)*Math.min(dt,15):0);
+        S.est=Math.min(route.total,Math.max(0,go+(m.pos-go)*Math.min(.6,40/acc*Math.max(1,dt/2))));
+      }
+      S.estT=fixAt;S.at=pointAt(route,S.est);
+      if(S.est<route.total-10)dir=bearing(S.at,pointAt(route,S.est+40));
+      $('left').textContent=((route.total-S.est)/1000).toFixed(1);
+      $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,S.est)));
+      updateGuidance(S.est);
+      showMe(S.at,true);if(following)follow(S.at);
+      return;
+    }
+    S.est=null;
+  }
+  if(acc>MAX_ACC)return;
+  const k=S.at?Math.min(1,GOOD_ACC/acc):1,o=S.at||p;
+  S.at=[o[0]+(p[0]-o[0])*k,o[1]+(p[1]-o[1])*k];
+  showMe(S.at,true);if(following)follow(S.at);
+}
 function onPos(pos){
   const c=pos.coords,p=[c.latitude,c.longitude];
   fixAt=Date.now();
   // A weak fix still shows where the rider is (dropping it froze the map until the next good one),
   // but it's too rough for distance, climb and guidance: those catch up on the next good fix.
-  const weak=c.accuracy>GOOD_ACC;
-  if(weak){
-    msg(c.accuracy>1000?'המיקום גס מאוד. בהגדרות הטלפון: לאפשר "מיקום מדויק" לדפדפן'
-      :`אות GPS חלש (דיוק ${Math.round(c.accuracy)} מ')`);
-    if(c.accuracy>MAX_ACC||Date.now()-goodAt<5000)return;
-  }else{goodAt=Date.now();msg(noWake?NO_WAKE:'')}
-  showMe(p,weak);
-  if(weak){if(following)follow(p);return}
+  let acc=c.accuracy;
+  // a jump no bicycle can make is a bad fix too, whatever accuracy it claims (unless it keeps coming)
+  if(S.last&&S.lastT&&acc<=GOOD_ACC){
+    const d=hav(S.last,p),dt=Math.max(1,(fixAt-S.lastT)/1000);
+    if(d>100&&d/dt>MAX_SPEED&&(S.odd=(S.odd||0)+1)<=8)acc=Math.max(d,GOOD_ACC+1);
+  }
+  if(acc>GOOD_ACC){
+    msg(c.accuracy>1000||fixAt-Math.max(goodAt,rideAt)>60000
+      ?`הטלפון נותן מיקום גס (${Math.round(acc)} מ'). בהגדרות: להפעיל "מיקום מדויק" לדפדפן ולכבות חיסכון בסוללה`
+      :`אות GPS חלש (דיוק ${Math.round(acc)} מ')`);
+    if(fixAt-goodAt>=5000)weakFix(p,acc);
+    return;
+  }
+  goodAt=S.lastT=fixAt;S.odd=0;S.v=c.speed>0?c.speed:0;msg(noWake?NO_WAKE:'');
   if(S.last){
     const d=hav(S.last,p);
     if(d>3){S.dist+=d;trail.addLatLng(p);}            // ignore GPS jitter
@@ -642,10 +691,14 @@ function onPos(pos){
     }else{S.grade=null;$('grade').textContent='--'}
     $('warn').hidden=n.d<OFF_ROUTE;
     updateGuidance(n.pos);
-  }else S.onRoute=false;
+    S.est=n.d<GRADE_MAX_OFF?n.pos:null;S.estT=fixAt;
+  }else{S.onRoute=false;S.est=null}
   $('climb').textContent=Math.round(S.climb);
-  updateDir(c,p,n);aimMe();
-  if(following)follow(p);
+  updateDir(c,p,n);
+  // on the route, within what the GPS can be off by: show the rider on the road itself
+  const at=n&&n.d<=Math.min(GRADE_MAX_OFF,Math.max(20,acc))?pointAt(route,n.pos):p;
+  S.at=at;showMe(at);
+  if(following)follow(at);
   if(Date.now()-savedAt>5000)saveRide();
 }
 /* ---------- guidance: off-route alert, next turn, next climb ---------- */
@@ -760,15 +813,29 @@ function findClimbs(r){
   }
   return out;
 }
+// The whole route as one profile, for when no climb is near.
+function routeProfile(r){
+  if(r.prof)return r.prof;
+  const n=Math.max(2,Math.min(300,Math.round(r.total/25)+1)),step=r.total/(n-1),prof=[];
+  let j=0;
+  for(let k=0;k<n;k++){
+    const d=k*step;while(j<r.cum.length-2&&r.cum[j+1]<d)j++;
+    const l=r.cum[j+1]-r.cum[j],t=l?Math.min(1,Math.max(0,(d-r.cum[j])/l)):0;
+    prof.push(r.ele[j]+(r.ele[j+1]-r.ele[j])*t);
+  }
+  const v={startCum:0,endCum:r.total,len:r.total,prof,step,whole:true};
+  Object.defineProperty(r,'prof',{value:v});   // not enumerable: never saved with the route
+  return v;
+}
 function drawClimb(c,pos){
   const cv=$('climbCv'),ctx=cv.getContext('2d'),dpr=window.devicePixelRatio||1;
   const W=cv.clientWidth,H=cv.clientHeight;if(!W||!H)return;
   cv.width=W*dpr;cv.height=H*dpr;ctx.scale(dpr,dpr);
-  const p=c.prof,n=p.length,min=Math.min(...p),max=Math.max(...p),rng=Math.max(1,max-min);
+  const p=c.prof,n=p.length,min=Math.min(...p),max=Math.max(...p),rng=Math.max(c.whole?40:1,max-min),step=c.step||25;
   const x=k=>k/(n-1)*W,y=v=>H-2-(v-min)/rng*(H-32);
   for(let k=0;k<n-1;k++){
     const a=Math.max(0,k-2),b=Math.min(n-1,k+2);
-    const g=Math.max(0,(p[b]-p[a])/((b-a)*25)*100);
+    const g=Math.max(0,(p[b]-p[a])/((b-a)*step)*100);
     ctx.fillStyle=`hsl(${120-Math.min(g,12)/12*120},75%,45%)`;
     ctx.beginPath();ctx.moveTo(x(k),H);ctx.lineTo(x(k),y(p[k]));ctx.lineTo(x(k+1)+0.5,y(p[k+1]));ctx.lineTo(x(k+1)+0.5,H);ctx.closePath();ctx.fill();
   }
@@ -780,7 +847,7 @@ function drawClimb(c,pos){
   ctx.beginPath();
   if(pos<c.startCum){ctx.moveTo(16,py-8);ctx.lineTo(3,py-16);ctx.lineTo(3,py)}
   else{ctx.moveTo(px,py-1);ctx.lineTo(ax-8,py-15);ctx.lineTo(ax+8,py-15)}
-  ctx.closePath();ctx.lineWidth=3;ctx.lineJoin='round';ctx.strokeStyle='#fff';ctx.stroke();ctx.fillStyle='#2563eb';ctx.fill();
+  ctx.closePath();ctx.lineWidth=3;ctx.lineJoin='round';ctx.strokeStyle='#fff';ctx.stroke();ctx.fillStyle='#ef1c1c';ctx.fill();
   ctx.fillStyle='#fff';ctx.font='11px system-ui';
   ctx.textAlign='left';ctx.fillText(`\u2066${Math.round(max)}\u2069 מ'`,4,11);
   ctx.textAlign='right';ctx.fillText(`${(c.len/1000).toFixed(1)} ק"מ`,W-4,11);
@@ -808,7 +875,13 @@ function updateGuidance(pos){
     if(!el.hidden)el.textContent=`🏁 סוף המסלול בעוד ${fmtD(Math.max(0,end))}`;
   }
   const c=climbs.find(c=>c.endCum>pos+10),card=$('climbCard');
-  if(!c||c.startCum-pos>CLIMB_AHEAD){card.hidden=true;document.body.classList.remove('hasclimb');return}
+  if(!c||c.startCum-pos>CLIMB_AHEAD){
+    if(!(route.totalGain>0)){card.hidden=true;document.body.classList.remove('hasclimb');return}   // no elevation in this route
+    card.hidden=false;document.body.classList.add('hasclimb');
+    $('climbTxt').textContent=c?`העלייה הבאה בעוד ${fmtD(c.startCum-pos)}`:'אין עוד עליות משמעותיות עד הסוף';
+    $('climbTxt2').textContent=`כל המסלול · גובה כאן ${Math.round(along(route.ele,pos))} מ' · נותרו ${Math.max(0,Math.round(route.totalGain-along(route.gain,pos)))} מ' טיפוס`;
+    drawClimb(routeProfile(route),pos);return;
+  }
   card.hidden=false;document.body.classList.add('hasclimb');
   $('climbTxt').textContent=pos<c.startCum?`עלייה בעוד ${fmtD(c.startCum-pos)}`:`בעלייה · נותרו ${fmtD(c.endCum-pos)} לפסגה`;
   $('climbTxt2').textContent=`אורך ${(c.len/1000).toFixed(1)} ק"מ · +${Math.round(c.gain)} מ' · ממוצע ${c.avg.toFixed(1)}% · מקס' ${c.max.toFixed(0)}%`;
@@ -835,8 +908,9 @@ async function startRide(old){
   S=old?old.S:{dist:0,climb:0,altSm:null,altRef:null,last:null,idx:null,pos:null,onRoute:false,grade:null,t0:Date.now()};
   trail.setLatLngs(old?old.trail||[]:[]);
   setFollow(true);dir=null;S.from=null;
-  if(S.last)centerOn(S.last,16);else map.setZoom(16);
-  goodAt=0;denied=false;watchGPS();
+  if(S.at||S.last)centerOn(S.at||S.last,16);else map.setZoom(16);
+  goodAt=0;rideAt=Date.now();denied=false;watchGPS();
+  if(route)updateGuidance(S.est??S.pos??0);           // the profile shows at once, before the first GPS fix
   timer=setInterval(()=>{$('time').textContent=fmtT((Date.now()-S.t0)/1000);checkGPS()},1000);
   $('go').textContent='סיים רכיבה';$('go').classList.add('stop');
   saveRide();
@@ -902,7 +976,7 @@ $('follow').onclick=()=>{
 // moving the map by hand stops following; during a ride it comes back after 20 quiet seconds
 let back=null;
 const REFOLLOW_MS=20000;
-const later=()=>{clearTimeout(back);back=setTimeout(()=>{if(watchId!=null&&!cr&&!following){setFollow(true);if(S.last)follow(S.last)}},REFOLLOW_MS)};
+const later=()=>{clearTimeout(back);back=setTimeout(()=>{if(watchId!=null&&!cr&&!following){setFollow(true);if(S.at||S.last)follow(S.at||S.last)}},REFOLLOW_MS)};
 map.on('dragstart',()=>{setFollow(false);later()});
 map.on('dragend zoomend',()=>{if(!following)later()});
 
