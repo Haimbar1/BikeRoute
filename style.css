@@ -53,4 +53,5 @@ label.btn{cursor:pointer}
 .me.arrow.weak{opacity:.5}
 #follow{position:absolute;z-index:1000;right:10px;bottom:calc(var(--bar,72px) + var(--card,0px) + 28px);width:52px;height:52px;border:0;border-radius:50%;background:#fff;color:#374151;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px #0008}
 #follow.on{color:#2563eb}
-.creating #follow{display:none}
+.creating #follow,.creating #update{display:none}
+#update{position:absolute;z-index:1000;left:10px;bottom:calc(var(--bar,72px) + var(--card,0px) + 34px);border:0;border-radius:20px;background:#16a34a;color:#fff;font:700 14px system-ui;padding:11px 14px;box-shadow:0 2px 8px #0008}

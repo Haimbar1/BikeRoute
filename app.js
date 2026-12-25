@@ -1,3 +1,4 @@
+const VER='v12'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -482,6 +483,7 @@ window.addEventListener('online',()=>syncShared().then(updateOldRoutes).then(syn
 $('lib').onclick=async()=>{await renderLib();$('sheet').hidden=false;renderShared()};
 $('sheetClose').onclick=()=>$('sheet').hidden=true;
 (async()=>{
+  await 0;   // let the rest of this file load first: with no saved route nothing else here waits for it
   try{
     // migrate the old single saved route
     const old=localStorage.getItem('route');
@@ -952,4 +954,17 @@ const lockPortrait=()=>{try{screen.orientation.lock('portrait').catch(()=>{})}ca
 lockPortrait();
 $('go').addEventListener('click',lockPortrait);
 
-if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js?v='+VER).catch(()=>{});
+
+/* ---------- a new version is out: offer to refresh (a ride goes on after the reload) ---------- */
+async function checkVersion(){
+  if(!$('update').hidden||document.visibilityState!=='visible')return;
+  try{
+    const r=await fetch('app.js?check='+Date.now(),{cache:'no-store'});if(!r.ok)return;
+    const v=(await r.text()).match(/^const VER='([^']+)'/);
+    if(v&&v[1]!==VER)$('update').hidden=false;
+  }catch{}                                             // no reception: next time
+}
+$('update').onclick=()=>{saveRide();location.reload()};
+checkVersion();setInterval(checkVersion,5*60e3);
+document.addEventListener('visibilitychange',checkVersion);window.addEventListener('online',checkVersion);
