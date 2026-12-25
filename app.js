@@ -1,4 +1,4 @@
-const VER='v14'; // raise with every change: open apps compare it and offer to refresh
+const VER='v15'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -594,6 +594,7 @@ function follow(p,z){
 }
 const GOOD_ACC=50;   // meters: good enough to measure with
 const MAX_ACC=300;   // beyond this the spot is too far off to show at all
+const WEAK_OFF=1000; // meters: a weak fix can be this far aside although the phone claims less
 const MAX_SPEED=35;  // m/s
 let fixAt=0,goodAt=0,watchAt=0,rideAt=0,denied=false;
 // the spot on the route closest to p, between two distances along it
@@ -626,7 +627,7 @@ function weakFix(p,acc){
   if(route&&(S.est!=null||fixAt-goodAt>120000)){
     const first=S.est==null,dt=first?0:Math.max(0,(fixAt-S.estT)/1000);
     const m=first?firstPass(p,Math.max(0,(S.pos||0)-1000)):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
-    if(m&&m.d<=acc+100){
+    if(m&&m.d<=Math.max(WEAK_OFF,acc*3)){
       if(first)S.est=m.pos;
       else{
         const go=S.est+(fixAt-goodAt<120000?(S.v||0)*Math.min(dt,15):0);
@@ -925,9 +926,14 @@ async function startRide(old){
   if(!navigator.geolocation)return msg('אין תמיכה ב-GPS');
   S=old?old.S:{dist:0,climb:0,altSm:null,altRef:null,last:null,idx:null,pos:null,onRoute:false,grade:null,t0:Date.now()};
   trail.setLatLngs(old?old.trail||[]:[]);
+  $('dist').textContent=(S.dist/1000).toFixed(1);$('climb').textContent=Math.round(S.climb);   // also after a reload
   setFollow(true);dir=null;S.from=null;
   if(S.at||S.last)centerOn(S.at||S.last,16);else map.setZoom(16);
   goodAt=0;rideAt=Date.now();denied=false;watchGPS();
+  if(route&&S.pos!=null){
+    $('left').textContent=Math.max(0,(route.total-S.pos)/1000).toFixed(1);
+    $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,S.pos)));
+  }
   if(route)updateGuidance(S.est??S.pos??0);           // the profile shows at once, before the first GPS fix
   timer=setInterval(()=>{$('time').textContent=fmtT((Date.now()-S.t0)/1000);checkGPS()},1000);
   $('go').textContent='סיים רכיבה';$('go').classList.add('stop');
