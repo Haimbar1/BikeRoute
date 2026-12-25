@@ -1,4 +1,4 @@
-const VER='v15'; // raise with every change: open apps compare it and offer to refresh
+const VER='v16'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -949,8 +949,9 @@ function watchGPS(){
   },{enableHighAccuracy:true,maximumAge:0,timeout:20000});
 }
 // The phone can silently stop sending positions (after the screen was off, or another app was open):
-// ask again when nothing came for a while.
-const SILENT_MS=20000;
+// ask again when nothing came for a while. Not sooner: every restart makes the phone look for the
+// satellites again, which can itself take over half a minute.
+const SILENT_MS=60000;
 function checkGPS(){
   if(watchId==null||document.visibilityState!=='visible')return;
   if(!denied&&Date.now()-Math.max(fixAt,watchAt)>SILENT_MS){watchGPS();msg('מחפש אות GPS...')}
@@ -983,7 +984,7 @@ $('go').onclick=()=>watchId==null?startRide():stopRide();
 window.addEventListener('pagehide',saveRide);
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden')saveRide();
-  if(document.visibilityState==='visible'&&watchId!=null){if(!denied)watchGPS();keepAwake()}
+  if(document.visibilityState==='visible'&&watchId!=null){checkGPS();keepAwake()}
 });
 function setFollow(on){following=on;$('follow').classList.toggle('on',on)}
 // back to the rider; with no ride going on, find where we are first
