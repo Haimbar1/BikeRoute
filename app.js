@@ -1,4 +1,4 @@
-const VER='v13'; // raise with every change: open apps compare it and offer to refresh
+const VER='v14'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
 const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
@@ -608,26 +608,44 @@ function closestOn(p,from,to){
   }
   return best;
 }
+// The same on the rest of the route, taking the first time the route passes there (out-and-back roads).
+function firstPass(p,from){
+  let b=closestOn(p,from,route.total);if(!b)return null;
+  for(let d=from;d<b.pos;d+=200){
+    const m=closestOn(p,d,Math.min(b.pos,d+200));
+    if(m&&m.d<=b.d+30)return closestOn(p,Math.max(from,m.pos-200),Math.min(route.total,m.pos+200));
+  }
+  return b;
+}
 // A weak fix can be hundreds of meters to the side. On the route the rider stays on the road: moved
 // on at the last known speed and pulled only gently towards the weak fix. Off the route the arrow
 // moves only part of the way to it.
 function weakFix(p,acc){
   if(acc>1000)return;
-  if(route&&(S.est!=null||!S.at)){
+  // only a recent good fix can tell that the rider really left the route; otherwise keep looking for it
+  if(route&&(S.est!=null||fixAt-goodAt>120000)){
     const first=S.est==null,dt=first?0:Math.max(0,(fixAt-S.estT)/1000);
-    const m=first?closestOn(p,0,route.total):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
+    const m=first?firstPass(p,Math.max(0,(S.pos||0)-1000)):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
     if(m&&m.d<=acc+100){
       if(first)S.est=m.pos;
       else{
         const go=S.est+(fixAt-goodAt<120000?(S.v||0)*Math.min(dt,15):0);
         S.est=Math.min(route.total,Math.max(0,go+(m.pos-go)*Math.min(.6,40/acc*Math.max(1,dt/2))));
       }
+      // with no good fix at all, the ride's distance and climb come from the progress along the route
+      if(first&&!S.onRoute)S.pos=S.est;
+      else if(S.est>S.pos){
+        const d=S.est-S.pos;S.dist+=d;S.weakD=(S.weakD||0)+d;S.climb+=along(route.gain,S.est)-along(route.gain,S.pos);S.pos=S.est;
+        $('dist').textContent=(S.dist/1000).toFixed(1);$('climb').textContent=Math.round(S.climb);
+      }
+      S.onRoute=true;$('warn').hidden=true;
       S.estT=fixAt;S.at=pointAt(route,S.est);
       if(S.est<route.total-10)dir=bearing(S.at,pointAt(route,S.est+40));
       $('left').textContent=((route.total-S.est)/1000).toFixed(1);
       $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,S.est)));
       updateGuidance(S.est);
       showMe(S.at,true);if(following)follow(S.at);
+      if(fixAt-savedAt>5000)saveRide();
       return;
     }
     S.est=null;
@@ -652,13 +670,13 @@ function onPos(pos){
     msg(c.accuracy>1000||fixAt-Math.max(goodAt,rideAt)>60000
       ?`הטלפון נותן מיקום גס (${Math.round(acc)} מ'). בהגדרות: להפעיל "מיקום מדויק" לדפדפן ולכבות חיסכון בסוללה`
       :`אות GPS חלש (דיוק ${Math.round(acc)} מ')`);
-    if(fixAt-goodAt>=5000)weakFix(p,acc);
+    if(fixAt-goodAt>=5000){$('speed').textContent='--';weakFix(p,acc)}   // the speed isn't known, it's not 0
     return;
   }
   goodAt=S.lastT=fixAt;S.odd=0;S.v=c.speed>0?c.speed:0;msg(noWake?NO_WAKE:'');
   if(S.last){
     const d=hav(S.last,p);
-    if(d>3){S.dist+=d;trail.addLatLng(p);}            // ignore GPS jitter
+    if(d>3){S.dist+=Math.max(0,d-(S.weakD||0));S.weakD=0;trail.addLatLng(p);}            // ignore GPS jitter
     if(c.altitude!=null&&!S.onRoute){                              // climb with 3m hysteresis
       S.altSm=S.altSm==null?c.altitude:S.altSm*.8+c.altitude*.2;
       if(S.altRef==null)S.altRef=S.altSm;
