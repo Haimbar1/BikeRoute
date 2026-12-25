@@ -1,6 +1,6 @@
-const VER='v17'; // raise with every change: open apps compare it and offer to refresh
+const VER='v18'; // raise with every change: open apps compare it and offer to refresh
 const $=id=>document.getElementById(id);
-const map=L.map('map',{zoomControl:false,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
+const map=L.map('map',{zoomControl:false,zoomSnap:.25,rotate:true,rotateControl:false,touchRotate:false,shiftKeyRotate:false}).setView([32.08,34.78],13);
 const layers={
   'רחובות':L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Tiles © Esri'}),
   'לוויין':L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Tiles © Esri'})
@@ -543,10 +543,13 @@ function along(arr,d){
 }
 // keep the rider in the middle of the visible map, at whatever zoom the rider chose
 function centerOn(p,z=map.getZoom()){
+  map.setView(centreFor(p,z),z,{animate:true});
+}
+function centreFor(p,z){
   const b=rad(map.getBearing?map.getBearing():0);
   const top=$('stats').offsetHeight+($('turn').hidden?0:$('turn').offsetHeight+8);
   const bot=$('bar').offsetHeight+($('climbCard').hidden?0:$('climbCard').offsetHeight+8);
-  map.setView(map.unproject(map.project(p,z).add([Math.sin(b)*(bot-top)/2,Math.cos(b)*(bot-top)/2]),z),z,{animate:true});
+  return map.unproject(map.project(p,z).add([Math.sin(b)*(bot-top)/2,Math.cos(b)*(bot-top)/2]),z);
 }
 // The rider on the map: a dot, or an arrow once the direction of travel is known.
 let dir=null;
@@ -592,6 +595,16 @@ function follow(p,z){
   const go=()=>{if(following)centerOn(p,z)};
   if(dir!=null&&turnMap(dir))recentre=setTimeout(go,TURN_MS+50);else go();
 }
+// Checked every second of a ride, whatever moved the map (a turn, a zoom, a panel that changed its
+// height): with rough GPS the next position, which used to put it right, can be long in coming.
+let fingers=0;
+const count=e=>{fingers=e.touches.length};
+['touchstart','touchend','touchcancel'].forEach(t=>document.addEventListener(t,count,{passive:true,capture:true}));
+function keepCentred(){
+  if(!following||fingers||!meMarker||cr||map._animatingZoom)return;
+  const l=meMarker.getLatLng(),z=map.getZoom();
+  if(map.project(centreFor([l.lat,l.lng],z),z).distanceTo(map.project(map.getCenter(),z))>12)follow([l.lat,l.lng]);
+}
 const GOOD_ACC=50;   // meters: good enough to measure with
 const MAX_ACC=300;   // beyond this the spot is too far off to show at all
 const WEAK_OFF=1000; // meters: a weak fix can be this far aside although the phone claims less
@@ -618,6 +631,15 @@ function firstPass(p,from){
   }
   return b;
 }
+// How fast the weak fixes move along the route (m/s, over the last minute): without it the arrow
+// trails behind the rider. Until there are enough of them, the last real speed.
+function weakSpeed(pos){
+  const h=S.hist=(S.hist||[]).filter(x=>fixAt-x[0]<60000);h.push([fixAt,pos]);
+  if(h.length<4||fixAt-h[0][0]<20000)return fixAt-goodAt<60000?S.v||0:0;
+  let mt=0,mp=0,a=0,b=0;h.forEach(x=>{mt+=x[0]/h.length;mp+=x[1]/h.length});
+  h.forEach(x=>{a+=(x[0]-mt)*(x[1]-mp);b+=(x[0]-mt)**2});
+  return b?Math.min(20,Math.max(0,a/b*1000)):0;
+}
 // the ridden line is drawn where the rider is shown, not where a rough fix fell
 function addTrail(q){
   const l=trail.getLatLngs(),e=l[l.length-1];
@@ -633,9 +655,9 @@ function weakFix(p,acc){
     const first=S.est==null,dt=first?0:Math.max(0,(fixAt-S.estT)/1000);
     const m=first?firstPass(p,Math.max(0,(S.pos||0)-1000)):closestOn(p,Math.max(0,S.est-acc),Math.min(route.total,S.est+20*dt+acc));
     if(m&&m.d<=Math.max(WEAK_OFF,acc*3)){
-      if(first)S.est=m.pos;
+      if(first){S.est=m.pos;S.hist=[]}
       else{
-        const go=S.est+(fixAt-goodAt<120000?(S.v||0)*Math.min(dt,15):0);
+        const go=S.est+weakSpeed(m.pos)*Math.min(dt,15);
         S.est=Math.min(route.total,Math.max(0,go+(m.pos-go)*Math.min(.6,40/acc*Math.max(1,dt/2))));
       }
       // with no good fix at all, the ride's distance and climb come from the progress along the route
@@ -685,7 +707,7 @@ function onPos(pos){
     if(fixAt-goodAt>=5000){$('speed').textContent='--';weakFix(p,acc)}   // the speed isn't known, it's not 0
     return;
   }
-  goodAt=S.lastT=fixAt;S.odd=0;S.v=c.speed>0?c.speed:0;msg(noWake?NO_WAKE:'');
+  goodAt=S.lastT=fixAt;S.odd=0;S.hist=[];S.v=c.speed>0?c.speed:0;msg(noWake?NO_WAKE:'');
   if(S.last){
     const d=hav(S.last,p);
     if(d>3){S.dist+=Math.max(0,d-(S.weakD||0));S.weakD=0;}            // ignore GPS jitter
@@ -837,51 +859,77 @@ function findClimbs(r){
     const gain=s[peak]-s[st],len=(peak-st)*step;
     if(gain>=15&&len>=200&&gain/len>=.02){
       let mx=0;for(let z=st;z+4<=peak;z++)mx=Math.max(mx,s[z+4]-s[z]);
-      out.push({startCum:st*step,endCum:peak*step,gain,len,avg:gain/len*100,max:mx,prof:s.slice(st,peak+1)});
+      out.push({startCum:st*step,endCum:peak*step,gain,len,avg:gain/len*100,max:mx});
       k=peak+1;
     }else k=Math.max(k+1,st+1);
   }
   return out;
 }
-// The whole route as one profile, for when no climb is near.
-function routeProfile(r){
-  if(r.prof)return r.prof;
-  const n=Math.max(2,Math.min(300,Math.round(r.total/25)+1)),step=r.total/(n-1),prof=[];
-  let j=0;
-  for(let k=0;k<n;k++){
-    const d=k*step;while(j<r.cum.length-2&&r.cum[j+1]<d)j++;
-    const l=r.cum[j+1]-r.cum[j],t=l?Math.min(1,Math.max(0,(d-r.cum[j])/l)):0;
-    prof.push(r.ele[j]+(r.ele[j+1]-r.ele[j])*t);
+// The stretch of the route the map shows now: from the rider back and ahead to the map's edges
+// (or the visible stretch closest to the rider, when the map was moved away).
+function viewRange(pos){
+  const box=map.getSize(),top=$('stats').offsetHeight,bot=box.y-$('bar').offsetHeight-$('climbCard').offsetHeight;
+  const seen=d=>{const q=map.latLngToContainerPoint(pointAt(route,d));return q.x>=0&&q.x<=box.x&&q.y>=top&&q.y<=bot};
+  const c=map.getCenter(),mpp=40075016*Math.cos(rad(c.lat))/256/2**map.getZoom(),step=Math.max(4,mpp*8);
+  let at=Math.min(route.total,Math.max(0,pos));
+  if(!seen(at)){
+    let hit=null;
+    for(let d=0;d<=route.total;d+=Math.max(step,route.total/3000))if(seen(d)&&(hit==null||Math.abs(d-pos)<Math.abs(hit-pos)))hit=d;
+    if(hit!=null)at=hit;
   }
-  const v={startCum:0,endCum:r.total,len:r.total,prof,step,whole:true};
-  Object.defineProperty(r,'prof',{value:v});   // not enumerable: never saved with the route
-  return v;
+  let a=at,b=at;
+  while(a>0&&seen(a-step))a-=step;
+  while(b<route.total&&seen(b+step))b+=step;
+  const least=Math.min(route.total,200);
+  if(b-a<least){const m=(a+b)/2;a=Math.min(route.total-least,Math.max(0,m-least/2));b=a+least}
+  return[Math.max(0,a),Math.min(route.total,b)];
 }
-function drawClimb(c,pos){
+let profPos=0;
+function drawProfile(pos){
+  profPos=pos;
   const cv=$('climbCv'),ctx=cv.getContext('2d'),dpr=window.devicePixelRatio||1;
   const W=cv.clientWidth,H=cv.clientHeight;if(!W||!H)return;
   cv.width=W*dpr;cv.height=H*dpr;ctx.scale(dpr,dpr);
-  const p=c.prof,n=p.length,min=Math.min(...p),max=Math.max(...p),rng=Math.max(c.whole?40:1,max-min),step=c.step||25;
-  const x=k=>k/(n-1)*W,y=v=>H-2-(v-min)/rng*(H-32);
+  const [from,to]=viewRange(pos),len=to-from,n=Math.max(2,Math.round(W/2)),at=k=>from+len*k/(n-1),ele=d=>along(route.ele,d);
+  const p=[...Array(n)].map((_,k)=>ele(at(k))),min=Math.min(...p),max=Math.max(...p);
+  // a nearly flat stretch must not look like a mountain
+  const rng=Math.max(max-min,Math.min(40,Math.max(10,len*.04)));
+  const x=k=>k/(n-1)*W,y=v=>H-6-(v-min)/rng*(H-38);
   for(let k=0;k<n-1;k++){
-    const a=Math.max(0,k-2),b=Math.min(n-1,k+2);
-    const g=Math.max(0,(p[b]-p[a])/((b-a)*step)*100);
+    const m=(at(k)+at(k+1))/2,half=Math.max(50,len/n),a=Math.max(0,m-half),b=Math.min(route.total,m+half);
+    const g=Math.max(0,(ele(b)-ele(a))/(b-a)*100);
     ctx.fillStyle=`hsl(${120-Math.min(g,12)/12*120},75%,45%)`;
     ctx.beginPath();ctx.moveTo(x(k),H);ctx.lineTo(x(k),y(p[k]));ctx.lineTo(x(k+1)+0.5,y(p[k+1]));ctx.lineTo(x(k+1)+0.5,H);ctx.closePath();ctx.fill();
   }
-  // "you are here": an arrow standing on the slope, the part already climbed dimmed. Before the
-  // climb it waits at the start, pointing into it.
-  const f=Math.min(1,Math.max(0,(pos-c.startCum)/(c.endCum-c.startCum)))*(n-1),k0=Math.min(n-2,Math.floor(f));
-  const px=f/(n-1)*W,py=y(p[k0]+(p[k0+1]-p[k0])*(f-k0)),ax=Math.min(W-9,Math.max(9,px));
-  ctx.fillStyle='#111827a6';ctx.fillRect(0,0,px,H);
-  ctx.beginPath();
-  if(pos<c.startCum){ctx.moveTo(16,py-8);ctx.lineTo(3,py-16);ctx.lineTo(3,py)}
-  else{ctx.moveTo(px,py-1);ctx.lineTo(ax-8,py-15);ctx.lineTo(ax+8,py-15)}
-  ctx.closePath();ctx.lineWidth=3;ctx.lineJoin='round';ctx.strokeStyle='#fff';ctx.stroke();ctx.fillStyle='#ef1c1c';ctx.fill();
+  // "you are here": a red arrow standing on the road, the part already ridden dimmed
+  const px=(pos-from)/len*W;
+  if(px>0){ctx.fillStyle='#111827a6';ctx.fillRect(0,0,Math.min(W,px),H)}
+  if(px>=-1&&px<=W+1){
+    const py=y(ele(pos)),ax=Math.min(W-9,Math.max(9,px));
+    ctx.beginPath();ctx.moveTo(px,py-1);ctx.lineTo(ax-8,py-15);ctx.lineTo(ax+8,py-15);
+    ctx.closePath();ctx.lineWidth=3;ctx.lineJoin='round';ctx.strokeStyle='#fff';ctx.stroke();ctx.fillStyle='#ef1c1c';ctx.fill();
+  }
   ctx.fillStyle='#fff';ctx.font='11px system-ui';
   ctx.textAlign='left';ctx.fillText(`\u2066${Math.round(max)}\u2069 מ'`,4,11);
-  ctx.textAlign='right';ctx.fillText(`${(c.len/1000).toFixed(1)} ק"מ`,W-4,11);
+  ctx.textAlign='right';ctx.fillText(len<1000?`${Math.round(len/10)*10} מ'`:`${(len/1000).toFixed(1)} ק"מ`,W-4,11);
 }
+// zooming or moving the map changes the profile's range with it
+let profQ=0;
+const redrawProfile=()=>{if(!profQ)profQ=requestAnimationFrame(()=>{profQ=0;if(route&&!$('climbCard').hidden)drawProfile(profPos)})};
+map.on('zoom move rotate resize zoomend moveend',redrawProfile);
+// and a two-finger zoom on the profile zooms the map
+let pinch=null;
+const gap=e=>Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);
+$('climbCard').addEventListener('touchstart',e=>{pinch=e.touches.length===2?{d:Math.max(20,gap(e)),z:map.getZoom()}:null},{passive:true});
+$('climbCard').addEventListener('touchmove',e=>{
+  if(!pinch||e.touches.length!==2)return;
+  e.preventDefault();
+  const z=Math.min(19,Math.max(8,Math.round((pinch.z+Math.log2(Math.max(20,gap(e))/pinch.d))*4)/4));
+  if(z===map.getZoom())return;
+  const l=following&&meMarker&&meMarker.getLatLng();
+  map.setView(l?centreFor([l.lat,l.lng],z):map.getCenter(),z,{animate:false});
+},{passive:false});
+['touchend','touchcancel'].forEach(t=>$('climbCard').addEventListener(t,()=>{pinch=null}));
 function hideGuidance(){
   $('turn').hidden=true;$('climbCard').hidden=true;document.body.classList.remove('hasclimb');
   if(turnMarker){turnMarker.remove();turnMarker=null}
@@ -909,13 +957,13 @@ function updateGuidance(pos){
     if(!(route.totalGain>0)){card.hidden=true;document.body.classList.remove('hasclimb');return}   // no elevation in this route
     card.hidden=false;document.body.classList.add('hasclimb');
     $('climbTxt').textContent=c?`העלייה הבאה בעוד ${fmtD(c.startCum-pos)}`:'אין עוד עליות משמעותיות עד הסוף';
-    $('climbTxt2').textContent=`כל המסלול · גובה כאן ${Math.round(along(route.ele,pos))} מ' · נותרו ${Math.max(0,Math.round(route.totalGain-along(route.gain,pos)))} מ' טיפוס`;
-    drawClimb(routeProfile(route),pos);return;
+    $('climbTxt2').textContent=`גובה כאן ${Math.round(along(route.ele,pos))} מ' · נותרו ${Math.max(0,Math.round(route.totalGain-along(route.gain,pos)))} מ' טיפוס`;
+    drawProfile(pos);return;
   }
   card.hidden=false;document.body.classList.add('hasclimb');
   $('climbTxt').textContent=pos<c.startCum?`עלייה בעוד ${fmtD(c.startCum-pos)}`:`בעלייה · נותרו ${fmtD(c.endCum-pos)} לפסגה`;
   $('climbTxt2').textContent=`אורך ${(c.len/1000).toFixed(1)} ק"מ · +${Math.round(c.gain)} מ' · ממוצע ${c.avg.toFixed(1)}% · מקס' ${c.max.toFixed(0)}%`;
-  drawClimb(c,pos);
+  drawProfile(pos);
 }
 
 // The ride is kept on the phone while riding: Android may close the page in the background.
@@ -946,7 +994,7 @@ async function startRide(old){
     $('climbleft').textContent=Math.max(0,Math.round(route.totalGain-along(route.gain,S.pos)));
   }
   if(route)updateGuidance(S.est??S.pos??0);           // the profile shows at once, before the first GPS fix
-  timer=setInterval(()=>{$('time').textContent=fmtT((Date.now()-S.t0)/1000);checkGPS()},1000);
+  timer=setInterval(()=>{$('time').textContent=fmtT((Date.now()-S.t0)/1000);checkGPS();keepCentred()},1000);
   $('go').textContent='סיים רכיבה';$('go').classList.add('stop');
   saveRide();
   keepAwake();
@@ -1009,11 +1057,14 @@ $('follow').onclick=()=>{
     const p=[pos.coords.latitude,pos.coords.longitude];msg();showMe(p);centerOn(p,z);
   },()=>msg('לא ניתן לאתר את המיקום שלך'),{enableHighAccuracy:true,timeout:10000,maximumAge:10000});
 };
-// moving the map by hand stops following; during a ride it comes back after 20 quiet seconds
+// moving the map by hand stops following; during a ride it comes back after 10 quiet seconds
 let back=null;
-const REFOLLOW_MS=20000;
+const REFOLLOW_MS=10000;
 const later=()=>{clearTimeout(back);back=setTimeout(()=>{if(watchId!=null&&!cr&&!following){setFollow(true);if(S.at||S.last)follow(S.at||S.last)}},REFOLLOW_MS)};
-map.on('dragstart',()=>{setFollow(false);later()});
+// (a two-finger zoom often starts as a small drag: that one keeps following)
+let dragAt=0,wasOn=false;
+map.on('dragstart',()=>{dragAt=Date.now();wasOn=following;setFollow(false);later()});
+map.on('zoomstart',()=>{if(watchId!=null&&wasOn&&!following&&Date.now()-dragAt<600)setFollow(true)});
 map.on('dragend zoomend',()=>{if(!following)later()});
 
 /* ---------- layout: panels sit below / above each other by their real height ---------- */
